@@ -217,6 +217,23 @@ namespace GuzzleHttp {
     }
 }
 
+namespace WHMCS {
+    class Session
+    {
+        public static $data = [];
+
+        public static function get($key)
+        {
+            return self::$data[$key] ?? null;
+        }
+
+        public static function set($key, $value): void
+        {
+            self::$data[$key] = $value;
+        }
+    }
+}
+
 namespace {
     function logActivity($message, $user = ''): void
     {
@@ -226,6 +243,7 @@ namespace {
     require_once __DIR__ . '/../modules/gateways/chip/api.php';
     require_once __DIR__ . '/../modules/gateways/chip/helpers.php';
     require_once __DIR__ . '/../modules/gateways/chip/action.php';
+    require_once __DIR__ . '/../modules/gateways/chip/gateway.php';
 
     use WHMCS\Database\Capsule;
 
@@ -418,6 +436,13 @@ namespace {
 
     check('same credentials return the same client', $a === $b);
     check('different secret or brand returns a different client', $a !== $c && $a !== $d);
+
+    // ------------------------------------------------------------------ redirect token
+
+    $token = ChipGateway::redirect_token(77);
+    check('redirect_token() returns a 32-hex session token and reuses it for the same invoice', preg_match('/^[0-9a-f]{32}$/', $token) === 1 && ChipGateway::redirect_token(77) === $token, $token);
+    check('another invoice gets a different redirect token', ChipGateway::redirect_token(78) !== $token);
+    check('the redirect token is kept in the session under the invoice key', ChipGateway::redirect_token(77) === (\WHMCS\Session::$data['chip_redirect_token_77'] ?? null));
 
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 
