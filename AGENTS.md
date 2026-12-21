@@ -21,7 +21,7 @@ composer fix
 composer install
 ```
 
-There is no test suite in this repo — only `php-cs-fixer` for code style. Manual testing requires a working WHMCS installation and a CHIP Brand ID / Secret Key.
+There is no PHPUnit suite. `php tests/unit.php` (run by `.github/workflows/tests.yml`) covers the pure logic with WHMCS/Guzzle stubs — no database or gateway needed. Anything that touches WHMCS's invoice/ledger flow still needs a manual test on a WHMCS installation with a CHIP Brand ID / Secret Key.
 
 ## Architecture: Thin Gateway / Delegation Pattern
 
@@ -105,6 +105,7 @@ When adding a new payment method, create the `chip_*.php` wrapper, a `chip_*/` a
 Three GitHub Actions workflows in `.github/workflows/`:
 
 1. **`php-cs-fixer.yml`** — Lint on push/PR to `main`.
+1b. **`tests.yml`** — Runs `php tests/unit.php` on push/PR to `main`.
 2. **`build-release.yml`** — On PR: builds `chip-for-whmcs-pr-<#>.zip` (modules/ + LICENSE) and uploads as workflow artifact. On tag push: creates a GitHub Release with the same archive using `softprops/action-gh-release`.
 3. **`auto-generate-pr-summary.yml`** — On PR open/sync: uses `scripts/generate_pr_summary.py` (Ollama Cloud, default model `gemini-3-flash-preview:cloud`) to draft a PR body and overwrite the description via `gh pr edit`. Requires `OLLAMA_API_KEY` (var or secret).
 
@@ -112,6 +113,6 @@ Three GitHub Actions workflows in `.github/workflows/`:
 
 ## Repository Hygiene
 
-- The repo has **no test suite** and no PHPStan/PHPUnit. Validation = lint + manual WHMCS install.
+- The repo has no PHPStan/PHPUnit. Validation = `php-cs-fixer` + `php tests/unit.php` (dependency-free unit checks with stubbed WHMCS classes) + manual WHMCS install for anything that touches the ledger.
 - `composer.lock` is git-ignored; only `composer.json` is committed.
 - Versioning lives in `changelog.txt` (WHMCS convention) and the `CHIP_MODULE_VERSION` constant in `chip/api.php` — bump both together.
