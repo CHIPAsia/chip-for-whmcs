@@ -1,5 +1,13 @@
 == Changelog ==
 
+## [1.7.11] - 2026-12-21
+
+### Fixed
+- Capture guard: the invoice purchase marker is now updated under a per-invoice MySQL advisory lock (`chip_inv_marker_<invoiceid>`), so a checkout redirect and a capture for the same invoice running at the same time can no longer overwrite each other's ids. If the lock cannot be taken the update proceeds without it and logs `CHIP Marker Warning`.
+
+### Added
+- `tests/unit.php`: dependency-free unit checks (stubbed WHMCS/Guzzle) for the whitelist fail-open, the callback invoice/brand binding, the invoice marker encoding/limits/pruning, the capture acknowledgement rule and the per-credential API client cache. `.github/workflows/tests.yml` runs it on every push and PR.
+
 ## [1.7.10] - 2026-12-21
 
 ### Fixed

@@ -68,24 +68,51 @@ class ChipHelpers
             return;
         }
 
-        $setting_name = self::INVOICE_PURCHASE_PREFIX . $invoice_id;
-        $existing = (string) Capsule::table('tblconfiguration')
-            ->where('setting', $setting_name)
-            ->value('value');
+        self::with_invoice_marker_lock($invoice_id, function () use ($invoice_id, $payment_id): void {
+            $setting_name = self::INVOICE_PURCHASE_PREFIX . $invoice_id;
+            $existing = (string) Capsule::table('tblconfiguration')
+                ->where('setting', $setting_name)
+                ->value('value');
 
-        $ids = self::decode_invoice_purchase_ids($existing);
-        $ids = array_values(array_filter($ids, function ($existing_id) use ($payment_id) {
-            return $existing_id !== $payment_id;
-        }));
-        $ids[] = $payment_id;
+            $ids = self::decode_invoice_purchase_ids($existing);
+            $ids = array_values(array_filter($ids, function ($existing_id) use ($payment_id) {
+                return $existing_id !== $payment_id;
+            }));
+            $ids[] = $payment_id;
 
-        if (count($ids) > self::INVOICE_PURCHASE_MAX) {
-            $ids = array_slice($ids, -self::INVOICE_PURCHASE_MAX);
-        }
+            if (count($ids) > self::INVOICE_PURCHASE_MAX) {
+                $ids = array_slice($ids, -self::INVOICE_PURCHASE_MAX);
+            }
 
-        WHMCSSetting::setValue($setting_name, time() . ':' . implode('|', $ids));
+            WHMCSSetting::setValue($setting_name, time() . ':' . implode('|', $ids));
+        });
 
         self::sweep(self::INVOICE_PURCHASE_PREFIX, self::INVOICE_PURCHASE_TTL);
+    }
+
+    /**
+     * Serialise the read-modify-write of one invoice's marker. The marker is a single
+     * tblconfiguration row shared by link() and capture(), so a checkout redirect and a capture for
+     * the same invoice running at once can drop each other's ids. Uses the same MySQL advisory-lock
+     * pattern as the payment lock; a missed lock updates without it rather than losing the id.
+     */
+    private static function with_invoice_marker_lock(int $invoice_id, callable $callback)
+    {
+        $lock_name = 'chip_inv_marker_' . $invoice_id;
+        $row = Capsule::select('SELECT GET_LOCK(?, 3) as `lock`', [$lock_name]);
+        $locked = isset($row[0]->lock) && (int) $row[0]->lock === 1;
+
+        if (!$locked) {
+            \logActivity('CHIP Marker Warning: could not lock invoice #' . $invoice_id . '; updating the marker without the lock.');
+        }
+
+        try {
+            return $callback();
+        } finally {
+            if ($locked) {
+                Capsule::select('SELECT RELEASE_LOCK(?)', [$lock_name]);
+            }
+        }
     }
 
     /**
@@ -140,36 +167,38 @@ class ChipHelpers
             return;
         }
 
-        $setting_name = self::INVOICE_PURCHASE_PREFIX . $invoice_id;
-        $value = (string) Capsule::table('tblconfiguration')
-            ->where('setting', $setting_name)
-            ->value('value');
+        self::with_invoice_marker_lock($invoice_id, function () use ($invoice_id, $payment_id): void {
+            $setting_name = self::INVOICE_PURCHASE_PREFIX . $invoice_id;
+            $value = (string) Capsule::table('tblconfiguration')
+                ->where('setting', $setting_name)
+                ->value('value');
 
-        $ids = self::decode_invoice_purchase_ids($value);
+            $ids = self::decode_invoice_purchase_ids($value);
 
-        if (empty($ids)) {
-            return;
-        }
-
-        $remaining = [];
-        foreach ($ids as $id) {
-            if ($id !== $payment_id) {
-                $remaining[] = $id;
+            if (empty($ids)) {
+                return;
             }
-        }
 
-        if (count($remaining) === count($ids)) {
-            return;
-        }
+            $remaining = [];
+            foreach ($ids as $id) {
+                if ($id !== $payment_id) {
+                    $remaining[] = $id;
+                }
+            }
 
-        if (empty($remaining)) {
-            self::forget_invoice_purchase($invoice_id);
+            if (count($remaining) === count($ids)) {
+                return;
+            }
 
-            return;
-        }
+            if (empty($remaining)) {
+                self::forget_invoice_purchase($invoice_id);
 
-        $parts = explode(':', $value, 2);
-        WHMCSSetting::setValue($setting_name, $parts[0] . ':' . implode('|', $remaining));
+                return;
+            }
+
+            $parts = explode(':', $value, 2);
+            WHMCSSetting::setValue($setting_name, $parts[0] . ':' . implode('|', $remaining));
+        });
     }
 
     /**
