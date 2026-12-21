@@ -18,7 +18,7 @@ class ChipAPI
 
     public static function get_instance(string $secret_key, string $brand_id): self
     {
-        $key = md5($secret_key . $brand_id);
+        $key = md5($secret_key . '|' . $brand_id);
 
         if (!isset(self::$_instances[$key])) {
             self::$_instances[$key] = new self($secret_key, $brand_id);

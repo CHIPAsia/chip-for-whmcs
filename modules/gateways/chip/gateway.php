@@ -15,6 +15,14 @@ class ChipGateway
     private const MAX_CALLBACK_BODY_BYTES = 1048576; // 1 MB
 
     /**
+     * How long an in-flight gateway purchase (pending_charge / pending_execute) still blocks a
+     * new capture. Covers the timeout case the marker was added for - a charge_payment() that timed
+     * out after the gateway took the money leaves the purchase pending - without letting an
+     * abandoned purchase lock the invoice out indefinitely.
+     */
+    private const PENDING_CAPTURE_GUARD_WINDOW = 1800; // 30 minutes
+
+    /**
      * Build the nested `client` block that CHIP's /purchases/ endpoint
      * accepts to create or match a customer inline with a purchase.
      *
@@ -268,8 +276,19 @@ class ChipGateway
             foreach ($existing_payment_ids as $existing_payment_id) {
                 try {
                     $existing_payment = $chip->get_payment($existing_payment_id);
+                    $existing_status = (string) ($existing_payment['status'] ?? '');
 
-                    if (($existing_payment['status'] ?? '') === 'paid') {
+                    if ($existing_status === 'paid') {
+                        // Paid at the gateway AND already in WHMCS's ledger: the payment was used,
+                        // so it must not block. Drop it from the marker and keep looking at the
+                        // rest - a voided/reopened invoice would otherwise be refused for the whole
+                        // marker TTL even though nothing is collected for it any more.
+                        if (ChipHelpers::invoice_has_account_for_transid((int) $params['invoiceid'], $existing_payment_id)) {
+                            ChipHelpers::forget_invoice_purchase_id((int) $params['invoiceid'], $existing_payment_id);
+
+                            continue;
+                        }
+
                         \logActivity(sprintf(
                             'CHIP Capture Blocked: Invoice #%d already has a paid payment (%s) at the gateway. No second charge was made; credit the invoice from that payment.',
                             $params['invoiceid'],
@@ -279,6 +298,27 @@ class ChipGateway
                         return [
                             'status' => 'declined',
                             'declinereason' => 'A payment for this invoice is already paid at the gateway. No second charge was made.',
+                        ];
+                    }
+
+                    // Still in flight at the gateway (issuer 3DS/SCA, or a charge_payment() that
+                    // timed out after the money was taken). Charging again here is exactly the
+                    // second charge this guard exists to prevent, so answer "pending" and let the
+                    // existing attempt settle. Only while the attempt is recent: an abandoned
+                    // pending purchase must not lock the invoice out.
+                    if (in_array($existing_status, ['pending_charge', 'pending_execute'], true)
+                        && ChipHelpers::invoice_purchase_seen_within((int) $params['invoiceid'], self::PENDING_CAPTURE_GUARD_WINDOW)) {
+                        \logActivity(sprintf(
+                            'CHIP Capture Blocked: Invoice #%d has a payment in progress (%s, status %s) at the gateway. No second charge was made; the existing attempt has to settle first.',
+                            $params['invoiceid'],
+                            $existing_payment_id,
+                            $existing_status
+                        ));
+
+                        return [
+                            'status' => 'pending',
+                            'transid' => $existing_payment_id,
+                            'rawdata' => $existing_payment,
                         ];
                     }
                 } catch (Exception $e) {
@@ -428,7 +468,7 @@ class ChipGateway
         $length = isset($_SERVER['CONTENT_LENGTH']) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
 
         if ($length > $max_bytes) {
-            \header('Payload Too Large', true, 413);
+            \http_response_code(413);
             die('Callback body is too large');
         }
 
@@ -442,7 +482,7 @@ class ChipGateway
         \fclose($handle);
 
         if ($body === false || \strlen($body) > $max_bytes) {
-            \header('Payload Too Large', true, 413);
+            \http_response_code(413);
             die('Callback body is too large');
         }
 
@@ -499,7 +539,13 @@ class ChipGateway
         }
 
         if (!\ChipAction::payment_matches_invoice($params, $payment)) {
-            \logActivity('CHIP Callback Rejected: payment does not match invoice #' . $get_invoice_id);
+            \logActivity(sprintf(
+                'CHIP Callback Rejected: payment %s (reference %s, brand %s) does not match invoice #%d',
+                isset($payment['id']) && \is_scalar($payment['id']) ? (string) $payment['id'] : '?',
+                isset($payment['reference']) && \is_scalar($payment['reference']) ? (string) $payment['reference'] : '(none)',
+                isset($payment['brand_id']) && \is_scalar($payment['brand_id']) ? (string) $payment['brand_id'] : '(none)',
+                $get_invoice_id
+            ));
             \header('Bad Request', true, 400);
             die('Payment does not match invoice');
         }

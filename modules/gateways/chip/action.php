@@ -85,6 +85,11 @@ class ChipAction
                             $params['invoiceid'],
                             $payment_id
                         ));
+                    } else {
+                        // Credited by WHMCS: the marker has served its purpose. Leaving it behind
+                        // would make a later reopened invoice refuse every capture for the rest of
+                        // the marker TTL.
+                        ChipHelpers::forget_invoice_purchase((int) $params['invoiceid']);
                     }
 
                     return true;
@@ -96,6 +101,8 @@ class ChipAction
                     ->first();
 
                 if ($account) {
+                    ChipHelpers::forget_invoice_purchase((int) $params['invoiceid']);
+
                     return true;
                 }
 
