@@ -1,5 +1,20 @@
 == Changelog ==
 
+## [1.7.12] - 2026-12-21
+
+### Security
+- Cardholder name from the CHIP payment payload is reduced to a plain label (letters, digits, spaces, `.`, `'`, `-`, max 100 chars) before it is stored as the WHMCS pay-method description — it is payer-supplied at checkout and used to be persisted verbatim.
+- `redirect.php` now requires the per-invoice token that `link()` puts in the payment button URL and keeps in the session. A GET without it (for example a third-party page navigating a logged-in client) is refused before any gateway purchase is created. Clients with an invoice page already open need to reload it once.
+- `redirect.php` writes only printable, length-capped request values to the activity log; the raw `invoiceid` / `gateway` query values no longer reach `tblactivitylog`.
+- `redirect()` refuses an empty resolved payment-method whitelist (matching the `link()` configuration error) instead of sending `payment_method_whitelist: []` to CHIP.
+- Legacy per-method whitelist rows (`payment_method_whitelist__dnqr`, `...__visa`, `...__razer_shopeepay`, ...) are ignored after the group-tickbox migration; only the group keys and genuinely ungrouped methods are read. This is what the changelog and spec already claimed.
+- Callback: every failure before signature verification answers the same HTTP 403 with the body `Forbidden`. `Module Not Activated`, a missing invoiceid and a missing secretKey no longer give distinct answers or a 500, so an unauthenticated caller can no longer tell which gateway modules are active or which invoice ids exist. Public-key retrieval and `openssl_verify()` now fail closed if the key cannot be loaded or the signature is not valid base64.
+- CI: every GitHub Actions `uses:` is pinned to a full commit SHA; the release workflow validates the tag name and passes it to the shell through an environment variable.
+
+### Fixed
+- Invoice marker lock name is scoped to the database (`chip_inv_marker_<md5(db|invoice)>`): WHMCS installs sharing one MySQL server no longer contend on the same lock. A failing `GET_LOCK` query is caught and the marker update proceeds without the lock, as documented. `forget_invoice_purchase()` now takes the same lock as the other marker writes.
+- `tests/unit.php` covers the new behaviour (34 checks): legacy whitelist rows, cardholder name sanitisation, lock name/pairing, lock fail-open, re-remember ordering, forgetting the last id.
+
 ## [1.7.11] - 2026-12-21
 
 ### Fixed

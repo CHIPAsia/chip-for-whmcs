@@ -172,8 +172,11 @@ namespace WHMCS\Database {
         /** @var array<string, list<array<string, string>>> */
         public static $tables = [];
 
-        /** @var list<string> */
+        /** @var list<array{sql: string, bindings: array}> */
         public static $statements = [];
+
+        /** @var string 'grant' (default), 'deny' or 'throw' — drives the GET_LOCK stub. */
+        public static $lock_mode = 'grant';
 
         public static function table(string $name): FakeQuery
         {
@@ -183,10 +186,18 @@ namespace WHMCS\Database {
         /** @return list<object> */
         public static function select(string $sql, array $bindings = []): array
         {
-            self::$statements[] = $sql;
+            self::$statements[] = ['sql' => $sql, 'bindings' => $bindings];
 
             if (stripos($sql, 'GET_LOCK') !== false) {
-                return [(object) ['lock' => 1]];
+                if (self::$lock_mode === 'throw') {
+                    throw new \RuntimeException('lock query failed');
+                }
+
+                return [(object) ['lock' => self::$lock_mode === 'deny' ? 0 : 1]];
+            }
+
+            if (stripos($sql, 'DATABASE()') !== false) {
+                return [(object) ['db' => 'whmcs_test']];
             }
 
             return [(object) ['lock' => 1]];
@@ -206,6 +217,23 @@ namespace GuzzleHttp {
     }
 }
 
+namespace WHMCS {
+    class Session
+    {
+        public static $data = [];
+
+        public static function get($key)
+        {
+            return self::$data[$key] ?? null;
+        }
+
+        public static function set($key, $value): void
+        {
+            self::$data[$key] = $value;
+        }
+    }
+}
+
 namespace {
     function logActivity($message, $user = ''): void
     {
@@ -215,6 +243,7 @@ namespace {
     require_once __DIR__ . '/../modules/gateways/chip/api.php';
     require_once __DIR__ . '/../modules/gateways/chip/helpers.php';
     require_once __DIR__ . '/../modules/gateways/chip/action.php';
+    require_once __DIR__ . '/../modules/gateways/chip/gateway.php';
 
     use WHMCS\Database\Capsule;
 
@@ -241,6 +270,29 @@ namespace {
 
     $filtered = ChipHelpers::expand_whitelist_aliases(['card'], ['visa', 'fpx'], true);
     check('card group is filtered when availability is known', $filtered === ['visa'], implode(',', $filtered));
+
+    // Legacy per-method rows of a grouped method must not be read back: the group tickboxes own them.
+    $stored_params = [
+        'paymentWhitelist' => 'on',
+        'payment_method_whitelist__card' => 'on',
+        'payment_method_whitelist__fpx_b2b1' => 'on',
+        'payment_method_whitelist__dnqr' => 'on',
+        'payment_method_whitelist__visa' => 'on',
+        'payment_method_whitelist__duitnow_qr' => '',
+        'payment_method_whitelist__shopee_pay' => 'on',
+        'payment_method_whitelist__razer_shopeepay' => 'on',
+    ];
+    $ticked = ChipHelpers::collect_whitelist_keys($stored_params);
+    check('legacy per-method whitelist rows are ignored; group and ungrouped keys are kept', $ticked === ['card', 'fpx_b2b1', 'shopee_pay'], implode(',', $ticked));
+
+    // Payer-entered cardholder name is reduced to a plain label before it is stored as a description.
+    check(
+        'cardholder name markup and control characters are stripped',
+        ChipHelpers::sanitize_cardholder_name("<script>alert(1)</script>\n Aisyah binti Abu-Bakar") === 'scriptalert1script Aisyah binti Abu-Bakar',
+        ChipHelpers::sanitize_cardholder_name("<script>alert(1)</script>\n Aisyah binti Abu-Bakar")
+    );
+    check('an empty cardholder name falls back to a label', ChipHelpers::sanitize_cardholder_name('<>&') === 'Card');
+    check('a long cardholder name is capped at 100 characters', strlen(ChipHelpers::sanitize_cardholder_name(str_repeat('a', 250))) === 100);
 
     // ------------------------------------------------------------------ callback binding
 
@@ -303,13 +355,62 @@ namespace {
     ChipHelpers::forget_invoice_purchase(42);
     check('forget removes the whole marker', ChipHelpers::invoice_purchase(42) === null);
 
-    $lock_statements = array_filter(Capsule::$statements, function ($sql) {
-        return stripos($sql, 'GET_LOCK') !== false;
+    $lock_calls = array_values(array_filter(Capsule::$statements, function ($s) {
+        return stripos($s['sql'], 'GET_LOCK') !== false;
+    }));
+    $release_calls = array_values(array_filter(Capsule::$statements, function ($s) {
+        return stripos($s['sql'], 'RELEASE_LOCK') !== false;
+    }));
+    $pairs_match = count($lock_calls) === count($release_calls) && count($lock_calls) > 0;
+
+    foreach ($lock_calls as $i => $call) {
+        if (!isset($release_calls[$i]) || $release_calls[$i]['bindings'] !== $call['bindings']) {
+            $pairs_match = false;
+        }
+    }
+
+    check(
+        'every marker write takes the per-invoice lock and releases the same lock name',
+        $pairs_match && preg_match('/^chip_inv_marker_[0-9a-f]{32}$/', (string) ($lock_calls[0]['bindings'][0] ?? '')) === 1,
+        count($lock_calls) . ' lock / ' . count($release_calls) . ' release, name=' . (string) ($lock_calls[0]['bindings'][0] ?? '')
+    );
+
+    check(
+        'forget_invoice_purchase() also runs under the marker lock',
+        count($lock_calls) === count($release_calls) && count($lock_calls) >= 9,
+        count($lock_calls) . ' locks for 6 remembers + 1 forget-id + 1 forget + the payment-marker remember'
+    );
+
+    // Re-remembering an id moves it to the end rather than duplicating it.
+    Capsule::$tables['tblconfiguration'] = [];
+    ChipHelpers::remember_invoice_purchase(50, 'pay_a');
+    ChipHelpers::remember_invoice_purchase(50, 'pay_b');
+    ChipHelpers::remember_invoice_purchase(50, 'pay_a');
+    check('re-remembering an id moves it to the end', ChipHelpers::invoice_purchases(50) === ['pay_b', 'pay_a'], implode(',', ChipHelpers::invoice_purchases(50)));
+
+    ChipHelpers::forget_invoice_purchase_id(50, 'pay_a');
+    check('forgetting one id of two keeps the other', ChipHelpers::invoice_purchases(50) === ['pay_b']);
+    ChipHelpers::forget_invoice_purchase_id(50, 'pay_b');
+    check('forgetting the last id removes the whole marker', ChipHelpers::invoice_purchase(50) === null);
+
+    // A lock that cannot be granted still writes the marker (fail-open) and logs no release.
+    Capsule::$statements = [];
+    Capsule::$lock_mode = 'deny';
+    ChipHelpers::remember_invoice_purchase(51, 'pay_unlocked');
+    $denied_locks = array_filter(Capsule::$statements, function ($s) {
+        return stripos($s['sql'], 'GET_LOCK') !== false;
     });
-    $release_statements = array_filter(Capsule::$statements, function ($sql) {
-        return stripos($sql, 'RELEASE_LOCK') !== false;
+    $denied_releases = array_filter(Capsule::$statements, function ($s) {
+        return stripos($s['sql'], 'RELEASE_LOCK') !== false;
     });
-    check('marker updates take the per-invoice lock and release it', count($lock_statements) > 0 && count($lock_statements) === count($release_statements), count($lock_statements) . ' lock / ' . count($release_statements) . ' release');
+    check('a refused lock still records the purchase and skips RELEASE_LOCK', ChipHelpers::invoice_purchases(51) === ['pay_unlocked'] && count($denied_locks) === 1 && count($denied_releases) === 0, count($denied_locks) . ' lock / ' . count($denied_releases) . ' release');
+
+    // A GET_LOCK that throws is treated like a refused lock instead of failing the request.
+    Capsule::$statements = [];
+    Capsule::$lock_mode = 'throw';
+    ChipHelpers::remember_invoice_purchase(52, 'pay_lock_error');
+    check('a failing lock query still records the purchase', ChipHelpers::invoice_purchases(52) === ['pay_lock_error']);
+    Capsule::$lock_mode = 'grant';
 
     // ------------------------------------------------------------------ credited-payment lookup
 
@@ -335,6 +436,13 @@ namespace {
 
     check('same credentials return the same client', $a === $b);
     check('different secret or brand returns a different client', $a !== $c && $a !== $d);
+
+    // ------------------------------------------------------------------ redirect token
+
+    $token = ChipGateway::redirect_token(77);
+    check('redirect_token() returns a 32-hex session token and reuses it for the same invoice', preg_match('/^[0-9a-f]{32}$/', $token) === 1 && ChipGateway::redirect_token(77) === $token, $token);
+    check('another invoice gets a different redirect token', ChipGateway::redirect_token(78) !== $token);
+    check('the redirect token is kept in the session under the invoice key', ChipGateway::redirect_token(77) === (\WHMCS\Session::$data['chip_redirect_token_77'] ?? null));
 
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 
