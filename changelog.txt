@@ -1,5 +1,19 @@
 == Changelog ==
 
+## [1.7.10] - 2026-12-21
+
+### Fixed
+- Capture (`capture()`): the purchase marker is now recorded **before** `charge_payment()` is called. A timeout after the gateway took the money could otherwise leave the marker unwritten, allowing the next capture attempt to charge the same card again. The guard now checks every remembered attempt for the invoice (bounded to the five most recent) instead of only the latest, so a newer pending checkout/capture cannot hide an earlier paid purchase. The invoice marker is cleared once a payment is credited.
+- Callback/redirect: a signed `paid` payload is now bound to the invoice it completes. `complete_payment()` requires the payload's `reference` to match the invoice id (with the remembered-purchase fallback for legacy payloads without a reference) and rejects a payload whose `brand_id` does not match the configured gateway brand. This prevents a valid payload from another purchase of the same account from crediting a different invoice of the same amount.
+- Payment method whitelist: when the `/payment_methods/` availability lookup fails (`availableKnown = false`), the static **Card** group now fails **open** by emitting its member networks instead of silently removing Card from the whitelist during the outage.
+- API client: `ChipAPI::get_instance()` now caches one instance per `md5(secret_key . brand_id)` instead of a single process-wide instance, so admin configuration requests that load multiple CHIP gateways (e.g. `configgateways.php`) no longer reuse the first gateway's credentials for the others.
+- Callback: the raw request body is capped at 1 MB before signature verification, and oversized bodies receive HTTP 413. This closes an unauthenticated memory/CPU exhaustion path on the public callback endpoint.
+- Compatibility: removed the PHP 8-style typed property on `ChipAction::$pending_emails`, restoring the documented PHP 7.1+ support (typed properties require PHP 7.4+ and caused a parse error on WHMCS 8 installations running PHP 7.2/7.3).
+- Capture guard: an in-flight gateway purchase (`pending_charge` / `pending_execute`) now blocks a second capture for up to 30 minutes and answers `pending` instead of `declined`. This closes the timeout case the marker was recorded for — a `charge_payment()` that timed out after the money was taken leaves the purchase pending, and a retry used to pass the guard and charge again. Terminal non-paid states do not block, and an abandoned pending purchase stops blocking once the window passes.
+- Capture guard: a remembered purchase that is `paid` **and** already credited in WHMCS (`tblaccounts` row for that transid) is now dropped from the marker instead of blocking, and the marker is cleared when a capture callback finds the invoice credited. A voided or reopened invoice can therefore be collected again instead of being refused for the whole marker TTL.
+- Callback: the 1 MB guard now sets the status with `http_response_code(413)` (the previous `header('Payload Too Large', true, 413)` passed a string that is not a `Name: value` header), and the invoice-mismatch rejection logs the payload `id`, `reference` and `brand_id`.
+- API client: the per-credential cache key is `md5(secret_key . '|' . brand_id)`.
+
 ## [1.7.9] - 2026-11-24
 
 ### Fixed
