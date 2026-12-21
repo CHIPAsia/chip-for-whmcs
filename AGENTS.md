@@ -105,9 +105,10 @@ When adding a new payment method, create the `chip_*.php` wrapper, a `chip_*/` a
 Three GitHub Actions workflows in `.github/workflows/`:
 
 1. **`php-cs-fixer.yml`** — Lint on push/PR to `main`.
-1b. **`tests.yml`** — Runs `php tests/unit.php` on push/PR to `main`.
-2. **`build-release.yml`** — On PR: builds `chip-for-whmcs-pr-<#>.zip` (modules/ + LICENSE) and uploads as workflow artifact. On tag push: creates a GitHub Release with the same archive using `softprops/action-gh-release`.
-3. **`auto-generate-pr-summary.yml`** — On PR open/sync: uses `scripts/generate_pr_summary.py` (Ollama Cloud, default model `gemini-3-flash-preview:cloud`) to draft a PR body and overwrite the description via `gh pr edit`. Requires `OLLAMA_API_KEY` (var or secret).
+2. **`tests.yml`** — Runs `php tests/unit.php` on push/PR to `main` (PHP 7.4 and 8.3).
+3. **`build-release.yml`** — On PR: builds `chip-for-whmcs-pr-<#>.zip` (modules/ + LICENSE) and uploads as workflow artifact. On tag push: creates a GitHub Release with the same archive using `softprops/action-gh-release`.
+
+Every `uses:` is pinned to a full commit SHA with the version in a comment — do not put a mutable tag back.
 
 `.gitattributes` excludes dev/release files (`.vscode`, `*.md`, `.gitignore`, `.gitattributes`, `composer.json`, `changelog.txt`) from the release zip via `export-ignore`.
 
