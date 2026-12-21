@@ -3,14 +3,14 @@
 declare(strict_types=1);
 
 if (!defined('CHIP_MODULE_VERSION')) {
-    define('CHIP_MODULE_VERSION', '1.7.9');
+    define('CHIP_MODULE_VERSION', '1.7.10');
 }
 
 require_once __DIR__ . '/exceptions.php';
 
 class ChipAPI
 {
-    private static $_instance;
+    private static $_instances = [];
 
     private $brand_id;
     private $private_key;
@@ -18,11 +18,13 @@ class ChipAPI
 
     public static function get_instance(string $secret_key, string $brand_id): self
     {
-        if (self::$_instance == null) {
-            self::$_instance = new self($secret_key, $brand_id);
+        $key = md5($secret_key . $brand_id);
+
+        if (!isset(self::$_instances[$key])) {
+            self::$_instances[$key] = new self($secret_key, $brand_id);
         }
 
-        return self::$_instance;
+        return self::$_instances[$key];
     }
 
     public function __construct(string $private_key, string $brand_id)

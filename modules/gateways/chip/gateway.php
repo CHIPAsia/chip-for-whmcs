@@ -11,6 +11,9 @@ use WHMCS\Session;
 
 class ChipGateway
 {
+    /** Reject oversized callback bodies before reading/verifying them. */
+    private const MAX_CALLBACK_BODY_BYTES = 1048576; // 1 MB
+
     /**
      * Build the nested `client` block that CHIP's /purchases/ endpoint
      * accepts to create or match a customer inline with a purchase.
@@ -257,9 +260,12 @@ class ChipGateway
             // creates a new purchase per attempt, so without this check a capture that WHMCS runs
             // while the first payment's callback is still in flight (or timed out) charges the card
             // again - the merchant-visible "two successful payments, one invoice" case.
-            $existing_payment_id = ChipHelpers::invoice_purchase((int) $params['invoiceid']);
+            //
+            // Check every remembered attempt, not just the latest: a retry or a fresh checkout can
+            // add a newer pending purchase while an earlier one has already been paid.
+            $existing_payment_ids = ChipHelpers::invoice_purchases((int) $params['invoiceid']);
 
-            if ($existing_payment_id !== null) {
+            foreach ($existing_payment_ids as $existing_payment_id) {
                 try {
                     $existing_payment = $chip->get_payment($existing_payment_id);
 
@@ -311,12 +317,21 @@ class ChipGateway
 
             $create_payment = $chip->create_payment($purchase_params);
 
-            $charge_payment = $chip->charge_payment($create_payment['id'], ['recurring_token' => $params["gatewayid"]]);
+            if (!is_array($create_payment) || empty($create_payment['id'])) {
+                \logActivity("CHIP Capture Error for Invoice #{$params['invoiceid']}: gateway did not return a purchase id");
 
-            $payment_id = $create_payment['id'];
+                return ["status" => "declined", "declinereason" => "Gateway did not return a payment id."];
+            }
 
-            // Keep the marker current: the next capture for this invoice must see this purchase.
-            ChipHelpers::remember_invoice_purchase((int) $params['invoiceid'], (string) $payment_id);
+            $payment_id = (string) $create_payment['id'];
+
+            // Remember the purchase BEFORE charging it. If charge_payment() times out after the
+            // gateway took the money, the next capture attempt must still see this purchase and
+            // ask the gateway whether it is paid; writing the marker only after charge_payment()
+            // returned is what left the guard blind in exactly that case.
+            ChipHelpers::remember_invoice_purchase((int) $params['invoiceid'], $payment_id);
+
+            $charge_payment = $chip->charge_payment($payment_id, ['recurring_token' => $params["gatewayid"]]);
 
             // The lock only has to stop two requests from recording the same payment at once. It
             // used to be taken here and never released, so a capture callback arriving while this
@@ -359,12 +374,12 @@ class ChipGateway
                     // there WHMCS does not credit and the callback is the only credit path.
                     ChipHelpers::mark_capture_acknowledged($payment_id);
 
-                    return ["status" => "success", "transid" => $create_payment['id'], "rawdata" => $charge_payment, 'fee' => $fee];
+                    return ["status" => "success", "transid" => $payment_id, "rawdata" => $charge_payment, 'fee' => $fee];
                 } elseif ($charge_payment['status'] == 'pending_charge') {
-                    return ["status" => "pending", "transid" => $create_payment['id'], "rawdata" => $charge_payment];
+                    return ["status" => "pending", "transid" => $payment_id, "rawdata" => $charge_payment];
                 }
 
-                return ["status" => "declined", "transid" => $create_payment['id'], "rawdata" => $charge_payment];
+                return ["status" => "declined", "transid" => $payment_id, "rawdata" => $charge_payment];
             } finally {
                 if ($locked) {
                     Capsule::select('SELECT RELEASE_LOCK(?)', [$lock_name]);
@@ -399,6 +414,41 @@ class ChipGateway
         ];
     }
 
+    /**
+     * Read the raw callback body up to a safe bound before signature verification.
+     *
+     * The endpoint is public; without a limit an unauthenticated caller can make PHP load an
+     * arbitrarily large body into memory and hash it with openssl_verify.
+     *
+     * @return string
+     */
+    private static function read_callback_body()
+    {
+        $max_bytes = self::MAX_CALLBACK_BODY_BYTES;
+        $length = isset($_SERVER['CONTENT_LENGTH']) ? (int) $_SERVER['CONTENT_LENGTH'] : 0;
+
+        if ($length > $max_bytes) {
+            \header('Payload Too Large', true, 413);
+            die('Callback body is too large');
+        }
+
+        $handle = \fopen('php://input', 'rb');
+
+        if ($handle === false) {
+            return '';
+        }
+
+        $body = \stream_get_contents($handle, $max_bytes + 1);
+        \fclose($handle);
+
+        if ($body === false || \strlen($body) > $max_bytes) {
+            \header('Payload Too Large', true, 413);
+            die('Callback body is too large');
+        }
+
+        return $body;
+    }
+
     public static function callback($gateway_name)
     {
         require_once __DIR__ . '/api.php';
@@ -413,7 +463,8 @@ class ChipGateway
             die('No invoiceid parameter is set');
         }
 
-        if (empty($content = file_get_contents('php://input'))) {
+        $content = self::read_callback_body();
+        if ($content === '') {
             die('No input received');
         }
 
@@ -441,6 +492,17 @@ class ChipGateway
         }
 
         $payment = \json_decode($content, true);
+
+        if (!\is_array($payment) || !isset($payment['status'])) {
+            \header('Bad Request', true, 400);
+            die('Invalid payload');
+        }
+
+        if (!\ChipAction::payment_matches_invoice($params, $payment)) {
+            \logActivity('CHIP Callback Rejected: payment does not match invoice #' . $get_invoice_id);
+            \header('Bad Request', true, 400);
+            die('Payment does not match invoice');
+        }
 
         if ($payment['status'] != 'paid') {
             die('Status is not paid');

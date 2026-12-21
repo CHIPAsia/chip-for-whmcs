@@ -19,12 +19,12 @@ class ChipAction
      *
      * @var list<array{template: string, invoiceid: int, extra: array}>
      */
-    private static array $pending_emails = [];
+    private static $pending_emails = [];
 
     public static function complete_payment($params, $payment)
     {
         if (\is_array($payment)) { // success callback
-            $payment_id = $payment['id'];
+            $payment_id = isset($payment['id']) && \is_scalar($payment['id']) ? (string) $payment['id'] : '';
         } elseif (\is_string($payment)) { // success redirect
             try {
                 $chip = \ChipAPI::get_instance($params['secretKey'], $params['brandId']);
@@ -36,6 +36,16 @@ class ChipAction
                 return false;
             }
         } else {
+            return false;
+        }
+
+        if (!\is_array($payment) || !isset($payment['status'])) {
+            return false;
+        }
+
+        if (!self::payment_matches_invoice($params, $payment)) {
+            \logActivity('CHIP Complete Payment Rejected: payment ' . $payment_id . ' does not match invoice #' . (isset($params['invoiceid']) ? $params['invoiceid'] : '?'));
+
             return false;
         }
 
@@ -200,6 +210,10 @@ class ChipAction
                     return false;
                 }
 
+                // The invoice is credited; a later capture must not treat this purchase as still
+                // pending, and a reopened invoice should be allowed to collect again.
+                \ChipHelpers::forget_invoice_purchase((int) $params['invoiceid']);
+
                 if ($send_credit_card_email) {
                     $emailTemplate = "Credit Card Payment Confirmation";
                     $gateway = WHMCS\Module\Gateway::factory($params['paymentmethod']);
@@ -225,6 +239,60 @@ class ChipAction
         } finally {
             Capsule::select('SELECT RELEASE_LOCK(?)', ["chip_payment_$payment_id"]);
         }
+    }
+
+    /**
+     * Check that a purchase belongs to the invoice it is being applied to.
+     *
+     * The X-Signature proves the gateway sent the payload; it does not prove which invoice the
+     * purchase was created for. The invoice id travels in the callback URL's query string, so
+     * accept a paid payload only when its reference names this invoice (or, for a legacy payload
+     * without a reference, when this invoice actually created that purchase) and its brand
+     * matches the gateway configuration.
+     *
+     * @param array $params  WHMCS gateway invoice params.
+     * @param mixed $payment Decoded purchase payload.
+     * @return bool
+     */
+    public static function payment_matches_invoice(array $params, $payment): bool
+    {
+        if (!\is_array($payment)) {
+            return false;
+        }
+
+        $payment_id = isset($payment['id']) && \is_scalar($payment['id']) ? (string) $payment['id'] : '';
+
+        if ($payment_id === '') {
+            return false;
+        }
+
+        $own_brand = isset($params['brandId']) && \is_scalar($params['brandId']) ? strtolower(trim((string) $params['brandId'])) : '';
+        $payload_brand = isset($payment['brand_id']) && \is_scalar($payment['brand_id']) ? strtolower(trim((string) $payment['brand_id'])) : '';
+
+        if ($own_brand !== '' && $payload_brand !== '' && $payload_brand !== $own_brand) {
+            return false;
+        }
+
+        $expected_reference = isset($params['invoiceid']) && \is_scalar($params['invoiceid']) ? (string) $params['invoiceid'] : '';
+
+        if ($expected_reference === '') {
+            return false;
+        }
+
+        $reference = '';
+
+        if (isset($payment['reference']) && \is_scalar($payment['reference'])) {
+            $reference = (string) $payment['reference'];
+        } elseif (isset($payment['purchase']['reference']) && \is_scalar($payment['purchase']['reference'])) {
+            $reference = (string) $payment['purchase']['reference'];
+        }
+
+        if ($reference !== '') {
+            return $reference === $expected_reference;
+        }
+
+        // Legacy payload without a reference: accept only a purchase this invoice recorded.
+        return \ChipHelpers::invoice_has_purchase((int) $expected_reference, $payment_id);
     }
 
     /**

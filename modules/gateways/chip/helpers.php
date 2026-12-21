@@ -42,6 +42,9 @@ class ChipHelpers
     /** A checkout purchase only matters while its invoice can still be paid. */
     private const INVOICE_PURCHASE_TTL = 604800; // 7 days
 
+    /** Keep only the most recent purchase attempts per invoice. */
+    private const INVOICE_PURCHASE_MAX = 5;
+
     public static function mark_capture_acknowledged(string $payment_id): void
     {
         WHMCSSetting::setValue(self::CAPTURE_ACK_PREFIX . $payment_id, (string) time());
@@ -55,8 +58,9 @@ class ChipHelpers
     }
 
     /**
-     * Record which purchase this invoice is paying through. The value is "<epoch>:<payment id>" so
-     * the epoch stays the leading field the marker sweep compares against.
+     * Record which purchase this invoice is paying through. The value is
+     * "<epoch>:<payment id>|<payment id>|..." so the epoch stays the leading field the marker
+     * sweep compares against, while earlier attempts remain visible to the capture guard.
      */
     public static function remember_invoice_purchase(int $invoice_id, string $payment_id): void
     {
@@ -64,15 +68,33 @@ class ChipHelpers
             return;
         }
 
-        WHMCSSetting::setValue(self::INVOICE_PURCHASE_PREFIX . $invoice_id, time() . ':' . $payment_id);
+        $setting_name = self::INVOICE_PURCHASE_PREFIX . $invoice_id;
+        $existing = (string) Capsule::table('tblconfiguration')
+            ->where('setting', $setting_name)
+            ->value('value');
+
+        $ids = self::decode_invoice_purchase_ids($existing);
+        $ids = array_values(array_filter($ids, function ($existing_id) use ($payment_id) {
+            return $existing_id !== $payment_id;
+        }));
+        $ids[] = $payment_id;
+
+        if (count($ids) > self::INVOICE_PURCHASE_MAX) {
+            $ids = array_slice($ids, -self::INVOICE_PURCHASE_MAX);
+        }
+
+        WHMCSSetting::setValue($setting_name, time() . ':' . implode('|', $ids));
 
         self::sweep(self::INVOICE_PURCHASE_PREFIX, self::INVOICE_PURCHASE_TTL);
     }
 
-    public static function invoice_purchase(int $invoice_id): ?string
+    /**
+     * @return list<string>
+     */
+    public static function invoice_purchases(int $invoice_id): array
     {
         if ($invoice_id <= 0) {
-            return null;
+            return [];
         }
 
         // Read through the database instead of WHMCSSetting::getValue(): that helper keeps its own
@@ -82,9 +104,23 @@ class ChipHelpers
             ->where('setting', self::INVOICE_PURCHASE_PREFIX . $invoice_id)
             ->value('value');
 
-        $parts = explode(':', $value, 2);
+        return self::decode_invoice_purchase_ids($value);
+    }
 
-        return (count($parts) === 2 && $parts[1] !== '') ? $parts[1] : null;
+    public static function invoice_purchase(int $invoice_id): ?string
+    {
+        $ids = self::invoice_purchases($invoice_id);
+
+        if (empty($ids)) {
+            return null;
+        }
+
+        return $ids[count($ids) - 1];
+    }
+
+    public static function invoice_has_purchase(int $invoice_id, string $payment_id): bool
+    {
+        return in_array($payment_id, self::invoice_purchases($invoice_id), true);
     }
 
     public static function forget_invoice_purchase(int $invoice_id): void
@@ -92,6 +128,28 @@ class ChipHelpers
         Capsule::table('tblconfiguration')
             ->where('setting', self::INVOICE_PURCHASE_PREFIX . $invoice_id)
             ->delete();
+    }
+
+    /**
+     * @return list<string>
+     */
+    private static function decode_invoice_purchase_ids(string $value): array
+    {
+        $parts = explode(':', $value, 2);
+
+        if (count($parts) !== 2 || $parts[1] === '') {
+            return [];
+        }
+
+        $ids = [];
+
+        foreach (explode('|', $parts[1]) as $id) {
+            if ($id !== '') {
+                $ids[] = $id;
+            }
+        }
+
+        return $ids;
     }
 
     /**
@@ -181,6 +239,17 @@ class ChipHelpers
             $group = $groups[$key];
 
             if ($group['expand'] === 'static') {
+                if (!$availableKnown) {
+                    // Availability unknown (the /payment_methods/ lookup failed).
+                    // Fail OPEN: emit every member instead of silently dropping the
+                    // whole Card group from the whitelist during an outage.
+                    foreach ($group['members'] as $member) {
+                        $out[] = $member;
+                    }
+
+                    continue;
+                }
+
                 foreach ($group['members'] as $member) {
                     if (isset($available[$member])) {
                         $out[] = $member;
