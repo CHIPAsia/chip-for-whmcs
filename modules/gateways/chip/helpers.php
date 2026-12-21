@@ -95,24 +95,63 @@ class ChipHelpers
      * tblconfiguration row shared by link() and capture(), so a checkout redirect and a capture for
      * the same invoice running at once can drop each other's ids. Uses the same MySQL advisory-lock
      * pattern as the payment lock; a missed lock updates without it rather than losing the id.
+     *
+     * The lock name carries a hash of the database name: invoice ids repeat across WHMCS installs
+     * that share one MySQL server, and the lock namespace is per server, not per database.
      */
     private static function with_invoice_marker_lock(int $invoice_id, callable $callback)
     {
-        $lock_name = 'chip_inv_marker_' . $invoice_id;
-        $row = Capsule::select('SELECT GET_LOCK(?, 3) as `lock`', [$lock_name]);
-        $locked = isset($row[0]->lock) && (int) $row[0]->lock === 1;
+        $lock_name = 'chip_inv_marker_' . md5(self::current_database_name() . '|' . $invoice_id);
+        $locked = false;
 
-        if (!$locked) {
-            \logActivity('CHIP Marker Warning: could not lock invoice #' . $invoice_id . '; updating the marker without the lock.');
+        try {
+            $row = Capsule::select('SELECT GET_LOCK(?, 3) as `lock`', [$lock_name]);
+            $locked = isset($row[0]->lock) && (int) $row[0]->lock === 1;
+
+            if (!$locked) {
+                \logActivity('CHIP Marker Warning: could not lock invoice #' . $invoice_id . '; updating the marker without the lock.');
+            }
+        } catch (\Exception $e) {
+            \logActivity('CHIP Marker Warning: could not lock invoice #' . $invoice_id . ' (' . $e->getMessage() . '); updating the marker without the lock.');
         }
 
         try {
             return $callback();
         } finally {
             if ($locked) {
-                Capsule::select('SELECT RELEASE_LOCK(?)', [$lock_name]);
+                try {
+                    Capsule::select('SELECT RELEASE_LOCK(?)', [$lock_name]);
+                } catch (\Exception $e) {
+                    // The lock is released when the connection closes.
+                }
             }
         }
+    }
+
+    /** @var string|null */
+    private static $current_database_name = null;
+
+    private static function current_database_name(): string
+    {
+        if (self::$current_database_name !== null) {
+            return self::$current_database_name;
+        }
+
+        $name = 'default';
+
+        try {
+            $row = Capsule::select('SELECT DATABASE() as `db`');
+
+            if (isset($row[0]->db) && $row[0]->db !== null && $row[0]->db !== '') {
+                $name = (string) $row[0]->db;
+            }
+        } catch (\Exception $e) {
+            // Fall back to the shared name.
+        }
+
+        self::$current_database_name = $name;
+
+        return self::$current_database_name;
     }
 
     /**
@@ -151,6 +190,18 @@ class ChipHelpers
     }
 
     public static function forget_invoice_purchase(int $invoice_id): void
+    {
+        if ($invoice_id <= 0) {
+            return;
+        }
+
+        self::with_invoice_marker_lock($invoice_id, function () use ($invoice_id): void {
+            self::delete_invoice_purchase_marker($invoice_id);
+        });
+    }
+
+    /** Delete the marker row. Callers hold with_invoice_marker_lock(). */
+    private static function delete_invoice_purchase_marker(int $invoice_id): void
     {
         Capsule::table('tblconfiguration')
             ->where('setting', self::INVOICE_PURCHASE_PREFIX . $invoice_id)
@@ -191,7 +242,7 @@ class ChipHelpers
             }
 
             if (empty($remaining)) {
-                self::forget_invoice_purchase($invoice_id);
+                self::delete_invoice_purchase_marker($invoice_id);
 
                 return;
             }
@@ -768,16 +819,7 @@ class ChipHelpers
             return [];
         }
 
-        $keys = array_keys($params);
-        $result = preg_grep('/payment_method_whitelist__.*/', $keys);
-
-        $ticked = [];
-        foreach ($result as $key) {
-            if ($params[$key] == 'on') {
-                $key_array = explode('__', $key);
-                $ticked[] = end($key_array);
-            }
-        }
+        $ticked = self::collect_whitelist_keys($params);
 
         $secretKey = (string) ($params['secretKey'] ?? '');
         $brandId = (string) ($params['brandId'] ?? '');
@@ -793,5 +835,72 @@ class ChipHelpers
         $merchantAvailable = self::fetch_merchant_available_methods($secretKey, $brandId, $currency, $amount, $availableKnown);
 
         return self::expand_whitelist_aliases($ticked, $merchantAvailable, $availableKnown);
+    }
+
+    /**
+     * The ticked whitelist keys of a gateway's stored settings.
+     *
+     * Settings written before the grouped whitelist UI can still hold per-method rows such as
+     * `payment_method_whitelist__dnqr=on` or `payment_method_whitelist__visa=on`. Those are members
+     * of a group now: reading them again would let a stale row re-enable a method the merchant's
+     * group tickboxes exclude. Only the group keys and genuinely ungrouped methods are returned.
+     *
+     * @param array<string, mixed> $params
+     * @return list<string>
+     */
+    public static function collect_whitelist_keys(array $params): array
+    {
+        $groups = self::whitelist_alias_groups();
+        $group_members = [];
+
+        foreach ($groups as $group) {
+            foreach ($group['members'] as $member) {
+                $group_members[$member] = true;
+            }
+        }
+
+        $prefix = 'payment_method_whitelist__';
+        $ticked = [];
+
+        foreach ($params as $key => $value) {
+            $key = (string) $key;
+
+            if (strpos($key, $prefix) !== 0 || $value != 'on') {
+                continue;
+            }
+
+            $tail = substr($key, strlen($prefix));
+
+            // A group key always counts; a legacy per-method key of a grouped method does not.
+            if (!isset($groups[$tail]) && isset($group_members[$tail])) {
+                continue;
+            }
+
+            if ($tail !== '') {
+                $ticked[] = $tail;
+            }
+        }
+
+        return array_values(array_unique($ticked));
+    }
+
+    /**
+     * Turn a payer-entered cardholder name into a plain label for a WHMCS pay-method description.
+     * The value crosses from the payer's checkout into an admin/client screen, so keep only letters,
+     * digits and the punctuation real names use, and cap the length.
+     */
+    public static function sanitize_cardholder_name($raw): string
+    {
+        $name = (string) $raw;
+        $name = preg_replace('/[^\p{L}\p{M}0-9 .\'\-]/u', '', $name);
+        $name = trim((string) preg_replace('/\s+/', ' ', (string) $name));
+
+        if (function_exists('mb_substr')) {
+            $name = mb_substr($name, 0, 100);
+        } else {
+            $name = substr($name, 0, 100);
+        }
+
+        return $name === '' ? 'Card' : $name;
     }
 }

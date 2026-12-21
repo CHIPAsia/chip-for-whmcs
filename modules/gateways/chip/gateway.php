@@ -105,7 +105,7 @@ class ChipGateway
         $html = '<p>'
           . nl2br($params['paymentInformation'])
           . '<br />'
-          . '<a href="' . $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . $params['invoiceid'] . '&gateway=' . $gateway_name . '">'
+          . '<a href="' . $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . $params['invoiceid'] . '&gateway=' . $gateway_name . '&token=' . rawurlencode(self::redirect_token((int) $params['invoiceid'])) . '">'
           . '<img height="44px" src="' . $params['systemurl'] . 'modules/gateways/' . $gateway_name . '/' . $image_file . '" title="' . \Lang::trans($image_title) . '">'
           . '</a>'
           . '<br />'
@@ -115,6 +115,32 @@ class ChipGateway
           . '</p>';
 
         return $html;
+    }
+
+    /**
+     * Session-bound token for the redirect.php link of an invoice. redirect() refuses a request
+     * without it, so a third-party page cannot make a logged-in client's browser create a gateway
+     * purchase (or rewrite the invoice purchase marker) on a plain GET.
+     */
+    public static function redirect_token(int $invoice_id): string
+    {
+        $session_key = 'chip_redirect_token_' . $invoice_id;
+        $token = Session::get($session_key);
+
+        if (!is_string($token) || $token === '') {
+            $token = bin2hex(random_bytes(16));
+            Session::set($session_key, $token);
+        }
+
+        return $token;
+    }
+
+    /** Printable, bounded rendering of a request value for the activity log. */
+    private static function sanitize_log_value($value, int $max = 60): string
+    {
+        $clean = preg_replace('/[^\x20-\x7E]/', '?', (string) $value);
+
+        return substr((string) $clean, 0, $max);
     }
 
     public static function refund($params)
@@ -489,6 +515,20 @@ class ChipGateway
         return $body;
     }
 
+    /**
+     * Refuse a callback whose signature is not verified yet. Every failure before the signature
+     * check gets the same response and a generic body: distinct messages ("Module Not Activated",
+     * a 500 on a missing secretKey) would tell an unauthenticated caller which gateway modules are
+     * active and which invoice ids exist. The reason goes to the activity log for the operator.
+     */
+    private static function reject_callback(string $reason): void
+    {
+        \logActivity('CHIP Callback Rejected: ' . $reason);
+
+        \http_response_code(403);
+        die('Forbidden');
+    }
+
     public static function callback($gateway_name)
     {
         require_once __DIR__ . '/api.php';
@@ -500,35 +540,57 @@ class ChipGateway
         \App::load_function('invoice');
 
         if (!isset($_GET['invoiceid'])) {
-            die('No invoiceid parameter is set');
+            self::reject_callback('no invoiceid parameter');
         }
 
         $content = self::read_callback_body();
         if ($content === '') {
-            die('No input received');
+            self::reject_callback('empty body');
         }
 
         if (!isset($_SERVER['HTTP_X_SIGNATURE'])) {
-            die('No X Signature received from headers');
+            self::reject_callback('no X Signature header');
         }
 
         $get_invoice_id = filter_var($_GET['invoiceid'], FILTER_VALIDATE_INT);
         if (!$get_invoice_id || $get_invoice_id <= 0) {
-            die('Invalid invoice ID');
+            self::reject_callback('invalid invoice id');
         }
 
         $gatewayParams = getGatewayVariables($gateway_name);
 
-        if (!$gatewayParams['type']) {
-            die('Module Not Activated');
+        if (empty($gatewayParams['type'])) {
+            self::reject_callback('gateway module ' . $gateway_name . ' is not activated');
         }
 
-        $invoice = new \WHMCS\Invoice($get_invoice_id);
-        $params = $invoice->getGatewayInvoiceParams();
+        try {
+            $invoice = new \WHMCS\Invoice($get_invoice_id);
+            $params = $invoice->getGatewayInvoiceParams();
+        } catch (\Exception $e) {
+            self::reject_callback('invoice #' . $get_invoice_id . ' lookup failed: ' . $e->getMessage());
+        }
 
-        if (\openssl_verify($content, \base64_decode($_SERVER['HTTP_X_SIGNATURE']), \ChipAction::retrieve_public_key($params), 'sha256WithRSAEncryption') != 1) {
-            \header('Forbidden', true, 403);
-            die('Invalid X Signature');
+        if (empty($params['secretKey']) || empty($params['brandId'])) {
+            self::reject_callback('invoice #' . $get_invoice_id . ' has no CHIP gateway settings');
+        }
+
+        $verified = false;
+
+        try {
+            $public_key = \ChipAction::retrieve_public_key($params);
+            $signature = \base64_decode((string) $_SERVER['HTTP_X_SIGNATURE'], true);
+
+            if ($public_key !== '' && $signature !== false) {
+                $verified = \openssl_verify($content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
+            }
+        } catch (\Exception $e) {
+            $verified = false;
+        } catch (\Throwable $e) {
+            $verified = false;
+        }
+
+        if (!$verified) {
+            self::reject_callback('invalid X Signature for invoice #' . $get_invoice_id);
         }
 
         $payment = \json_decode($content, true);
@@ -589,7 +651,7 @@ class ChipGateway
 
         $get_invoice_id = filter_var($_GET['invoiceid'], FILTER_VALIDATE_INT);
         if (!$get_invoice_id || $get_invoice_id <= 0) {
-            \logActivity('CHIP Redirect: Invalid invoiceid ' . $_GET['invoiceid']);
+            \logActivity('CHIP Redirect: Invalid invoiceid ' . self::sanitize_log_value($_GET['invoiceid']));
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;
         }
@@ -598,7 +660,7 @@ class ChipGateway
         $params = $invoice->getGatewayInvoiceParams();
 
         if ($params['paymentmethod'] != $gateway_module) {
-            logActivity("CHIP Redirect: Gateway mismatch. Expected $gateway_module, got " . $params['paymentmethod']);
+            logActivity('CHIP Redirect: Gateway mismatch. Expected ' . self::sanitize_log_value($gateway_module) . ', got ' . $params['paymentmethod']);
             header('Location: ' . $params['returnurl']);
             exit;
         }
@@ -620,6 +682,17 @@ class ChipGateway
             }
         } else {
             \logActivity('CHIP Redirect: Unauthenticated access attempt for invoice #' . $get_invoice_id);
+            header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
+            exit;
+        }
+
+        // The link rendered by link() carries a token stored in this session. A third-party page
+        // cannot read it, so it cannot make a logged-in client start a purchase on a plain GET.
+        $expected_token = Session::get('chip_redirect_token_' . $get_invoice_id);
+        $given_token = isset($_GET['token']) ? (string) $_GET['token'] : '';
+
+        if (!is_string($expected_token) || $expected_token === '' || !hash_equals($expected_token, $given_token)) {
+            \logActivity('CHIP Redirect: Refused invoice #' . $get_invoice_id . ' - missing or wrong session token');
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;
         }
@@ -670,16 +743,7 @@ class ChipGateway
         ];
 
         if (isset($params['paymentWhitelist']) and $params['paymentWhitelist'] == 'on') {
-            $keys = array_keys($params);
-            $result = preg_grep('/payment_method_whitelist__.*/', $keys);
-
-            $ticked = [];
-            foreach ($result as $key) {
-                if ($params[$key] == 'on') {
-                    $key_array = explode('__', $key);
-                    $ticked[] = end($key_array);
-                }
-            }
+            $ticked = \ChipHelpers::collect_whitelist_keys($params);
 
             // Resolve against the ORDER's amount (in sen) so a method whose minimum
             // exceeds this invoice is resolved out, and so a method that only
@@ -695,7 +759,18 @@ class ChipGateway
                 $availableKnown
             );
 
-            $send_params['payment_method_whitelist'] = \ChipHelpers::expand_whitelist_aliases($ticked, $merchantAvailable, $availableKnown);
+            $whitelist = \ChipHelpers::expand_whitelist_aliases($ticked, $merchantAvailable, $availableKnown);
+
+            // link() already shows a configuration error for an empty whitelist; redirect() must
+            // refuse it too instead of sending an empty list that the gateway could read as
+            // "no restriction".
+            if (empty($whitelist)) {
+                \logActivity("CHIP Redirect: Payment method whitelisting error for Invoice #$get_invoice_id - refusing to create a payment");
+                echo '<p>Payment method whitelisting error. Please disable payment method whitelisting</p>';
+                exit;
+            }
+
+            $send_params['payment_method_whitelist'] = $whitelist;
         }
 
         if (isset($params['forceTokenization']) and $params['forceTokenization'] == 'on') {

@@ -15,36 +15,43 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Get version
         id: get_version
         run: |
           if [[ $GITHUB_REF == refs/tags/* ]]; then
-            echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+            VERSION="${GITHUB_REF#refs/tags/}"
+            if [[ ! "$VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+              echo "Refusing tag name with unexpected characters: $VERSION" >&2
+              exit 1
+            fi
+            echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
           else
-            echo "VERSION=pr-${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+            echo "VERSION=pr-${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Create Release Archive
+        env:
+          VERSION: ${{ steps.get_version.outputs.VERSION }}
         run: |
-          zip -r chip-for-whmcs-${{ steps.get_version.outputs.VERSION }}.zip modules/ LICENSE
+          zip -r "chip-for-whmcs-${VERSION}.zip" modules/ LICENSE
           # Also publish a VERSION-INDEPENDENT copy. GitHub resolves
           # /releases/latest/download/<asset> against the LATEST release, so a versioned name
           # (chip-for-whmcs-v1.7.4.zip) starts returning 404 the moment the next release is
           # published. This stable name gives merchants one permanent download URL.
-          cp chip-for-whmcs-${{ steps.get_version.outputs.VERSION }}.zip chip-for-whmcs.zip
+          cp "chip-for-whmcs-${VERSION}.zip" chip-for-whmcs.zip
 
       - name: Upload Artifact (PR)
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: chip-for-whmcs-${{ steps.get_version.outputs.VERSION }}
           path: chip-for-whmcs-${{ steps.get_version.outputs.VERSION }}.zip
 
       - name: Create Release and Upload Asset (Tag)
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           files: |
             chip-for-whmcs-${{ steps.get_version.outputs.VERSION }}.zip

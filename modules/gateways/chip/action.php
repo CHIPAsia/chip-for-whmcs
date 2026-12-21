@@ -199,7 +199,9 @@ class ChipAction
                 if ($payment['is_recurring_token'] && ($params['disableRecurring'] ?? '') !== 'on') {
                     $payMethod = RemoteCreditCard::factoryPayMethod($client, $client->billingContact);
                     $gateway = Gateway::factory($params['paymentmethod']);
-                    $payMethod->description = $payment['transaction_data']['extra']['cardholder_name'];
+                    $payMethod->description = \ChipHelpers::sanitize_cardholder_name(
+                        $payment['transaction_data']['extra']['cardholder_name'] ?? ''
+                    );
                     $payMethod->setGateway($gateway);
                     $payMethod_payment = $payMethod->payment;
                     $masked_pan = $payment['transaction_data']['extra']['masked_pan'];
