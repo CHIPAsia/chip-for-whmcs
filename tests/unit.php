@@ -78,7 +78,8 @@ namespace WHMCS\Database {
             return $row === null ? null : ($row->{$column} ?? null);
         }
 
-        public function first(): ?object
+        /** @return object|null */
+        public function first()
         {
             $matches = $this->matches();
 
