@@ -206,13 +206,63 @@ namespace WHMCS\Database {
 }
 
 namespace GuzzleHttp {
+    class FakeBody
+    {
+        private $contents;
+
+        public function __construct(string $contents)
+        {
+            $this->contents = $contents;
+        }
+
+        public function getContents(): string
+        {
+            return $this->contents;
+        }
+    }
+
+    class FakeResponse
+    {
+        public $status;
+
+        private $body;
+
+        public function __construct(string $body, int $status = 200)
+        {
+            $this->body = new FakeBody($body);
+            $this->status = $status;
+        }
+
+        public function getBody(): FakeBody
+        {
+            return $this->body;
+        }
+
+        public function getStatusCode(): int
+        {
+            return $this->status;
+        }
+    }
+
     class Client
     {
         public $config;
 
+        /** @var callable|null (string, string, array): FakeResponse */
+        public static $responder = null;
+
         public function __construct(array $config = [])
         {
             $this->config = $config;
+        }
+
+        public function request(string $method, string $uri, array $options = [])
+        {
+            if (self::$responder !== null) {
+                return (self::$responder)($method, $uri, $options);
+            }
+
+            throw new \RuntimeException('guzzle stub: no responder configured');
         }
     }
 }
@@ -464,7 +514,33 @@ namespace {
     check('signature_is_valid() refuses an empty or null public key', ChipGateway::signature_is_valid($payload, $signature, '') === false && ChipGateway::signature_is_valid($payload, $signature, null) === false);
     check('signature_is_valid() refuses a non-base64 signature', ChipGateway::signature_is_valid($payload, '!!!not-base64!!!', $public_pem) === false && ChipGateway::signature_is_valid($payload, '', $public_pem) === false);
     check('signature_is_valid() refuses a garbage signature', ChipGateway::signature_is_valid($payload, base64_encode('nonsense'), $public_pem) === false);
-    check('callback_public_key() answers an empty key instead of throwing when the lookup fails', ChipGateway::callback_public_key(['secretKey' => '', 'brandId' => '']) === '');
+
+    $rsa_other = \openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    $other_public_pem = \openssl_pkey_get_details($rsa_other)['key'];
+    check('signature_is_valid() refuses a signature made by another key', ChipGateway::signature_is_valid($payload, $signature, $other_public_pem) === false);
+    check('signature_is_valid() refuses an unparseable public key', ChipGateway::signature_is_valid($payload, $signature, 'not-a-pem') === false);
+
+    // The gateway stub answers an API error: the lookup must fail closed.
+    \GuzzleHttp\Client::$responder = function ($method, $uri, $options) {
+        throw new \ChipAPIException('stub lookup failed');
+    };
+    check('callback_public_key() answers an empty key when the lookup fails', ChipGateway::callback_public_key(['secretKey' => 'sigtestkey0000001', 'brandId' => 'brand-sig']) === '');
+
+    // The gateway stub answers the key: the lookup returns it.
+    \GuzzleHttp\Client::$responder = function ($method, $uri, $options) use ($public_pem) {
+        return new \GuzzleHttp\FakeResponse($public_pem, 200);
+    };
+    check('callback_public_key() returns the key the lookup answers', ChipGateway::callback_public_key(['secretKey' => 'sigtestkey0000002', 'brandId' => 'brand-sig']) === trim($public_pem));
+    \GuzzleHttp\Client::$responder = null;
+
+    // ------------------------------------------------------------------ callback rejection log throttle
+
+    Capsule::$tables['tblconfiguration'] = [];
+    check('claim_callback_reject_log() grants the first log for an invoice', ChipHelpers::claim_callback_reject_log(61) === true);
+    check('claim_callback_reject_log() refuses a second log inside the hour', ChipHelpers::claim_callback_reject_log(61) === false);
+    check('claim_callback_reject_log() grants another invoice its own log', ChipHelpers::claim_callback_reject_log(62) === true);
+    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_61')->update(['value' => (string) (time() - 4000)]);
+    check('claim_callback_reject_log() grants again after the hour', ChipHelpers::claim_callback_reject_log(61) === true);
 
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 

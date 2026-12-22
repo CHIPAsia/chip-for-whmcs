@@ -45,6 +45,12 @@ class ChipHelpers
     /** Keep only the most recent purchase attempts per invoice. */
     private const INVOICE_PURCHASE_MAX = 5;
 
+    /** Throttle marker for the "invalid X Signature" activity-log line. */
+    private const CALLBACK_REJECT_LOG_PREFIX = 'CHIP_CALLBACK_REJECT_LOG_';
+
+    /** At most one invalid-signature log line per invoice per hour, whoever sends the request. */
+    private const CALLBACK_REJECT_LOG_TTL = 3600;
+
     public static function mark_capture_acknowledged(string $payment_id): void
     {
         WHMCSSetting::setValue(self::CAPTURE_ACK_PREFIX . $payment_id, (string) time());
@@ -126,6 +132,35 @@ class ChipHelpers
                 }
             }
         }
+    }
+
+    /**
+     * Claim the right to write the "invalid X Signature" activity-log line for this invoice.
+     *
+     * The callback endpoint is public, so the rejection itself must never write a log row: an
+     * anonymous caller could otherwise add one row per request to tblactivitylog. The operator
+     * still wants to see that signatures are failing for a real invoice, so the first failure per
+     * invoice per TTL is logged and the rest are only answered 403.
+     */
+    public static function claim_callback_reject_log(int $invoice_id, int $ttl = self::CALLBACK_REJECT_LOG_TTL): bool
+    {
+        if ($invoice_id <= 0) {
+            return false;
+        }
+
+        $setting_name = self::CALLBACK_REJECT_LOG_PREFIX . $invoice_id;
+        $value = (string) Capsule::table('tblconfiguration')
+            ->where('setting', $setting_name)
+            ->value('value');
+        $now = time();
+
+        if ($value !== '' && ctype_digit($value) && ($now - (int) $value) < $ttl) {
+            return false;
+        }
+
+        WHMCSSetting::setValue($setting_name, (string) $now);
+
+        return true;
     }
 
     /** @var string|null */

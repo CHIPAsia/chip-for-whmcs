@@ -102,15 +102,16 @@ class ChipGateway
             }
         }
 
-        $redirect_url = $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . $params['invoiceid']
+        $redirect_url = $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . (int) $params['invoiceid']
           . '&gateway=' . rawurlencode((string) $gateway_name)
           . '&token=' . rawurlencode(self::redirect_token((int) $params['invoiceid']));
+        $image_url = $params['systemurl'] . 'modules/gateways/' . $gateway_name . '/' . $image_file;
 
         $html = '<p>'
           . nl2br($params['paymentInformation'])
           . '<br />'
           . '<a href="' . htmlspecialchars($redirect_url, ENT_QUOTES, 'UTF-8') . '">'
-          . '<img height="44px" src="' . $params['systemurl'] . 'modules/gateways/' . $gateway_name . '/' . $image_file . '" title="' . \Lang::trans($image_title) . '">'
+          . '<img height="44px" src="' . htmlspecialchars($image_url, ENT_QUOTES, 'UTF-8') . '" title="' . htmlspecialchars((string) \Lang::trans($image_title), ENT_QUOTES, 'UTF-8') . '">'
           . '</a>'
           . '<br />'
           . \Lang::trans('invoicerefnum')
@@ -540,13 +541,15 @@ class ChipGateway
      * a 500 on a missing secretKey) would tell an unauthenticated caller which gateway modules are
      * active and which invoice ids exist.
      *
-     * The endpoint is public, so only failures attributable to a resolved invoice ($log = true)
-     * write an activity-log row — otherwise one cheap request per row could fill tblactivitylog.
+     * The endpoint is public, so a rejected request writes an activity-log row only when the caller
+     * passes $log = true, which the caller does at most once per invoice per hour (see
+     * ChipHelpers::claim_callback_reject_log()); otherwise one cheap request per row could fill
+     * tblactivitylog.
      */
     private static function reject_callback(string $reason = '', bool $log = false): void
     {
         if ($log && $reason !== '') {
-            \logActivity('CHIP Callback Rejected: ' . substr($reason, 0, 200));
+            \logActivity('CHIP Callback Rejected: ' . self::sanitize_log_value($reason, 200));
         }
 
         \http_response_code(403);
@@ -577,7 +580,7 @@ class ChipGateway
      */
     public static function signature_is_valid($content, $signature_header, $public_key): bool
     {
-        if (!is_string($public_key) || $public_key === '') {
+        if (!is_string($public_key) || $public_key === '' || @\openssl_pkey_get_public($public_key) === false) {
             return false;
         }
 
@@ -588,7 +591,7 @@ class ChipGateway
         }
 
         try {
-            return \openssl_verify((string) $content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
+            return @\openssl_verify((string) $content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
         } catch (\Throwable $e) {
             return false;
         }
@@ -632,15 +635,18 @@ class ChipGateway
             $invoice = new \WHMCS\Invoice($get_invoice_id);
             $params = $invoice->getGatewayInvoiceParams();
         } catch (\Throwable $e) {
-            self::reject_callback('invoice #' . $get_invoice_id . ' lookup failed: ' . $e->getMessage(), true);
+            self::reject_callback();
         }
 
         if (empty($params['secretKey']) || empty($params['brandId'])) {
-            self::reject_callback('invoice #' . $get_invoice_id . ' has no CHIP gateway settings', true);
+            self::reject_callback();
         }
 
         if (!self::signature_is_valid($content, $_SERVER['HTTP_X_SIGNATURE'], self::callback_public_key($params))) {
-            self::reject_callback('invalid X Signature for invoice #' . $get_invoice_id, true);
+            self::reject_callback(
+                'invalid X Signature for invoice #' . $get_invoice_id,
+                \ChipHelpers::claim_callback_reject_log($get_invoice_id)
+            );
         }
 
         $payment = \json_decode($content, true);
@@ -692,8 +698,10 @@ class ChipGateway
         \App::load_function('gateway');
         \App::load_function('invoice');
 
+        // No invoice, no gateway: send the browser to the client area. An anonymous probe gets the
+        // same redirect as a bad id and writes no activity-log row - the endpoint is public.
         if (!isset($_GET['invoiceid'])) {
-            \logActivity('CHIP Redirect: Missing invoiceid');
+            header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;
         }
 
@@ -701,21 +709,33 @@ class ChipGateway
 
         $get_invoice_id = filter_var($_GET['invoiceid'], FILTER_VALIDATE_INT);
         if (!$get_invoice_id || $get_invoice_id <= 0) {
-            \logActivity('CHIP Redirect: Invalid invoiceid ' . self::sanitize_log_value($_GET['invoiceid']));
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;
         }
 
-        $invoice = new \WHMCS\Invoice($get_invoice_id);
-        $params = $invoice->getGatewayInvoiceParams();
-
+        // Authenticate BEFORE the invoice is loaded: loading it first answers differently for an
+        // existing and a nonexistent id (an uncaught exception for the latter), which is an
+        // invoice-existence oracle for an anonymous caller.
         $currentUser = new \WHMCS\Authentication\CurrentUser();
         $user = $currentUser->user();
         $admin = $currentUser->isAuthenticatedAdmin();
 
-        if ($admin) {
-            // The request is made by admin. No further check required.
-        } elseif ($user) {
+        if (!$admin && !$user) {
+            header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
+            exit;
+        }
+
+        try {
+            $invoice = new \WHMCS\Invoice($get_invoice_id);
+            $params = $invoice->getGatewayInvoiceParams();
+        } catch (\Throwable $e) {
+            // The caller is authenticated here, so this row is attributable.
+            \logActivity('CHIP Redirect: Invoice #' . $get_invoice_id . ' lookup failed: ' . self::sanitize_log_value($e->getMessage(), 200));
+            header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
+            exit;
+        }
+
+        if (!$admin) {
             $current_user_client_id = $currentUser->client()->id;
             $param_client_id = $params['clientdetails']['client_id'];
 
@@ -724,10 +744,6 @@ class ChipGateway
                 header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
                 exit;
             }
-        } else {
-            \logActivity('CHIP Redirect: Unauthenticated access attempt for invoice #' . $get_invoice_id);
-            header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
-            exit;
         }
 
         // Checked only after authentication: the mismatch answer (redirect to returnurl instead of
@@ -741,9 +757,7 @@ class ChipGateway
 
         // The link rendered by link() carries a token stored in this session. A third-party page
         // cannot read it, so it cannot make a logged-in client start a purchase on a plain GET.
-        $given_token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
-
-        if (!self::redirect_token_matches($get_invoice_id, $given_token)) {
+        if (!self::redirect_token_matches($get_invoice_id, $_GET['token'] ?? null)) {
             \logActivity('CHIP Redirect: Refused invoice #' . $get_invoice_id . ' - missing or wrong session token');
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;

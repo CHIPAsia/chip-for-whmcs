@@ -3,11 +3,11 @@
 ## [1.7.13] - 2026-12-22
 
 ### Fixed
-- Callback: malformed or unauthenticated requests that fail before the invoice resolves (no invoiceid, empty body, missing X-Signature, invalid invoice id, module not activated) answer 403 without writing an activity-log row. Only failures tied to a resolved invoice are logged, and the reason is capped at 200 characters — an unauthenticated caller can no longer fill `tblactivitylog` with one request per row.
-- `redirect()` checks authentication before the gateway-mismatch branch, so an unauthenticated caller can no longer tell an invoice that exists on another gateway from one that does not.
-- Callback signature verification and the redirect-token check are now small helpers (`ChipGateway::signature_is_valid()`, `ChipGateway::callback_public_key()`, `ChipGateway::redirect_token_matches()`); a `?token[]=x` array no longer triggers an "Array to string conversion" warning, and any key lookup or verification error answers `false` (fail closed).
+- Callback: an unauthenticated or malformed request no longer writes a `tblactivitylog` row. Every failure before the signature verifies answers the same 403; the `invalid X Signature` line is written at most once per invoice per hour (`CHIP_CALLBACK_REJECT_LOG_<invoiceid>`), and its reason is capped and sanitised (200 chars).
+- `redirect.php` now authenticates before the invoice is loaded (an anonymous request is redirected to the client area with no log row and cannot probe invoice ids), and a failing invoice lookup is caught and redirected instead of throwing.
+- Callback signature verification and the redirect-token check are now small helpers (`ChipGateway::signature_is_valid()`, `ChipGateway::callback_public_key()`, `ChipGateway::redirect_token_matches()`); `redirect()` passes `$_GET['token']` straight to the helper, which accepts only a non-empty string, and any key lookup or verification error answers `false` (fail closed).
+- `link()` HTML-escapes the payment link `href`, the gateway logo `src` and the `title`.
 - `collect_whitelist_keys()` casts the key tail to string (PHP < 8 `substr()` returns `false` when the key equals the prefix) and compares the value strictly.
-- The payment link's `href` is HTML-escaped (`&amp;` between query parameters).
 - Callback 400 responses use `http_response_code(400)` instead of `header('Bad Request', true, 400)`.
 - CI: unit checks also run on PHP 7.1 (the documented minimum); the release workflow passes the validated version to the upload and release steps through `env`.
 
