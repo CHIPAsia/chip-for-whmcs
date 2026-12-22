@@ -144,57 +144,89 @@ class ChipHelpers
      * anonymous caller could otherwise add one row per request to tblactivitylog. A per-invoice
      * allowance is not enough either: walking the invoice ids would still add one row per invoice
      * per window and one settings row per invoice. The budget is therefore a single
-     * tblconfiguration row holding "window_start:count", and at most CALLBACK_REJECT_LOG_MAX
-     * lines are written per window across the whole installation. The slot is claimed with a
-     * compare-and-set UPDATE, so a burst of simultaneous requests cannot all win.
+     * tblconfiguration row holding "window_start:count:suppressed", and at most
+     * CALLBACK_REJECT_LOG_MAX lines are written per window across the whole installation. The slot
+     * is claimed with a compare-and-set UPDATE, so a burst of simultaneous requests cannot all win.
+     *
+     * Requests over the budget are counted in the same row and reported as one summary line when
+     * the window rolls over, so an operator whose callbacks are all failing still sees the volume
+     * without the table growing per request.
      */
     public static function claim_callback_reject_log(int $ttl = self::CALLBACK_REJECT_LOG_TTL, int $max = self::CALLBACK_REJECT_LOG_MAX): bool
     {
         $now = time();
-        $row = Capsule::table('tblconfiguration')
+        $current = Capsule::table('tblconfiguration')
             ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
-            ->first();
-        $current = $row === null ? '' : (string) ($row['value'] ?? '');
+            ->value('value');
+        $exists = $current !== null;
+        $current = (string) $current;
 
         $window_start = 0;
         $count = 0;
+        $suppressed = 0;
 
+        // A malformed stored value is read as "no window yet" - safe, it only opens a fresh window.
         if ($current !== '' && strpos($current, ':') !== false) {
-            $parts = explode(':', $current, 2);
+            $parts = explode(':', $current);
             $window_start = (int) $parts[0];
-            $count = (int) $parts[1];
+            $count = max(0, (int) ($parts[1] ?? 0));
+            $suppressed = max(0, (int) ($parts[2] ?? 0));
         }
 
         if ($window_start <= 0 || ($now - $window_start) >= $ttl) {
+            if ($suppressed > 0) {
+                \logActivity('CHIP Callback Rejected: ' . $suppressed . ' further invalid X Signature requests in the last hour');
+            }
+
             $window_start = $now;
             $count = 0;
+            $suppressed = 0;
         }
 
         if ($count >= $max) {
+            // Over budget: only bump the suppressed counter in the same row, never a log row.
+            $new_value = $window_start . ':' . $count . ':' . ($suppressed + 1);
+
+            self::store_callback_reject_budget($exists, $current, $new_value);
+
             return false;
         }
 
-        $new_value = $window_start . ':' . ($count + 1);
+        $new_value = $window_start . ':' . ($count + 1) . ':' . $suppressed;
 
-        if ($row === null) {
-            try {
+        if (!$exists) {
+            return self::store_callback_reject_budget(false, $current, $new_value);
+        }
+
+        return self::store_callback_reject_budget(true, $current, $new_value);
+    }
+
+    /**
+     * Write the budget row: insert when it does not exist yet, otherwise a compare-and-set update
+     * (only the request that replaces the value it read wins). Returns true when this request
+     * wrote the row.
+     */
+    private static function store_callback_reject_budget(bool $exists, string $expected, string $new_value): bool
+    {
+        try {
+            if (!$exists) {
                 Capsule::table('tblconfiguration')->insert([
                     'setting' => self::CALLBACK_REJECT_LOG_NAME,
                     'value' => $new_value,
                 ]);
-            } catch (\Exception $e) {
-                return false;
+
+                return true;
             }
 
-            return true;
+            $updated = Capsule::table('tblconfiguration')
+                ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
+                ->where('value', $expected)
+                ->update(['value' => $new_value]);
+
+            return $updated === 1;
+        } catch (\Throwable $e) {
+            return false;
         }
-
-        $updated = Capsule::table('tblconfiguration')
-            ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
-            ->where('value', $current)
-            ->update(['value' => $new_value]);
-
-        return $updated === 1;
     }
 
     /** @var string|null */

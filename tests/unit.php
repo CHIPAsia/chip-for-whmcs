@@ -75,14 +75,14 @@ namespace WHMCS\Database {
         {
             $row = $this->first();
 
-            return $row === null ? null : ($row[$column] ?? null);
+            return $row === null ? null : ($row->{$column} ?? null);
         }
 
-        public function first(): ?array
+        public function first(): ?object
         {
             $matches = $this->matches();
 
-            return empty($matches) ? null : $matches[0];
+            return empty($matches) ? null : (object) $matches[0];
         }
 
         public function count(): int
@@ -285,9 +285,11 @@ namespace WHMCS {
 }
 
 namespace {
+    $GLOBALS['chip_log'] = [];
+
     function logActivity($message, $user = ''): void
     {
-        // no-op for the tests
+        $GLOBALS['chip_log'][] = (string) $message;
     }
 
     require_once __DIR__ . '/../modules/gateways/chip/api.php';
@@ -547,8 +549,19 @@ namespace {
     check('claim_callback_reject_log() grants a fixed global budget per window', $granted === 10, "granted={$granted}");
     check('claim_callback_reject_log() keeps one settings row, not one per request', count(Capsule::$tables['tblconfiguration']) === 1, 'rows=' . count(Capsule::$tables['tblconfiguration']));
 
-    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10']);
+    $budget = (string) Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->value('value');
+    check('claim_callback_reject_log() counts requests over the budget as suppressed', substr($budget, -2) === ':2', $budget);
+
+    $GLOBALS['chip_log'] = [];
+    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10:2']);
     check('claim_callback_reject_log() opens a fresh window after the hour', ChipHelpers::claim_callback_reject_log() === true);
+    $summary = implode("\n", $GLOBALS['chip_log']);
+    check('claim_callback_reject_log() logs one summary line for the suppressed requests', strpos($summary, '2 further invalid X Signature requests in the last hour') !== false, $summary);
+
+    // A second claim on an existing row goes through the compare-and-set update (the real row is an object).
+    Capsule::$tables['tblconfiguration'] = [];
+    ChipHelpers::claim_callback_reject_log();
+    check('claim_callback_reject_log() claims again on the existing row', ChipHelpers::claim_callback_reject_log() === true);
 
     // ------------------------------------------------------------------ redirect access decision
 
