@@ -580,21 +580,32 @@ class ChipGateway
      */
     public static function signature_is_valid($content, $signature_header, $public_key): bool
     {
-        if (!is_string($public_key) || $public_key === '' || @\openssl_pkey_get_public($public_key) === false) {
+        if (!is_string($public_key) || $public_key === '') {
+            return false;
+        }
+
+        $key = @\openssl_pkey_get_public($public_key);
+
+        if ($key === false) {
             return false;
         }
 
         $signature = \base64_decode((string) $signature_header, true);
+        $valid = false;
 
-        if ($signature === false || $signature === '') {
-            return false;
+        if ($signature !== false && $signature !== '') {
+            try {
+                $valid = \openssl_verify((string) $content, $signature, $key, 'sha256WithRSAEncryption') === 1;
+            } catch (\Throwable $e) {
+                $valid = false;
+            }
         }
 
-        try {
-            return @\openssl_verify((string) $content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
-        } catch (\Throwable $e) {
-            return false;
+        if (PHP_VERSION_ID < 80000) {
+            \openssl_free_key($key);
         }
+
+        return $valid;
     }
 
     public static function callback($gateway_name)
@@ -608,27 +619,27 @@ class ChipGateway
         \App::load_function('invoice');
 
         if (!isset($_GET['invoiceid'])) {
-            self::reject_callback('no invoiceid parameter');
+            self::reject_callback();
         }
 
         $content = self::read_callback_body();
         if ($content === '') {
-            self::reject_callback('empty body');
+            self::reject_callback();
         }
 
         if (!isset($_SERVER['HTTP_X_SIGNATURE'])) {
-            self::reject_callback('no X Signature header');
+            self::reject_callback();
         }
 
         $get_invoice_id = filter_var($_GET['invoiceid'], FILTER_VALIDATE_INT);
         if (!$get_invoice_id || $get_invoice_id <= 0) {
-            self::reject_callback('invalid invoice id');
+            self::reject_callback();
         }
 
         $gatewayParams = getGatewayVariables($gateway_name);
 
         if (empty($gatewayParams['type'])) {
-            self::reject_callback('gateway module ' . $gateway_name . ' is not activated');
+            self::reject_callback();
         }
 
         try {
@@ -645,7 +656,7 @@ class ChipGateway
         if (!self::signature_is_valid($content, $_SERVER['HTTP_X_SIGNATURE'], self::callback_public_key($params))) {
             self::reject_callback(
                 'invalid X Signature for invoice #' . $get_invoice_id,
-                \ChipHelpers::claim_callback_reject_log($get_invoice_id)
+                \ChipHelpers::claim_callback_reject_log()
             );
         }
 
@@ -688,6 +699,35 @@ class ChipGateway
         \ChipAction::send_pending_emails_after_response();
     }
 
+    /**
+     * Who is asking redirect.php? Kept pure so tests/unit.php can pin the rule that an anonymous
+     * caller is refused BEFORE the invoice is loaded (and without a log row).
+     *
+     * @return string 'admin' | 'client' | 'anonymous'
+     */
+    public static function redirect_caller_kind(bool $admin, bool $user): string
+    {
+        if ($admin) {
+            return 'admin';
+        }
+
+        if ($user) {
+            return 'client';
+        }
+
+        return 'anonymous';
+    }
+
+    /** May the logged-in client see this invoice? Plain id comparison, no side effects. */
+    public static function redirect_client_matches($user_client_id, $invoice_client_id): bool
+    {
+        if ($user_client_id === null || $invoice_client_id === null) {
+            return false;
+        }
+
+        return (string) $user_client_id === (string) $invoice_client_id;
+    }
+
     public static function redirect()
     {
         require_once __DIR__ . '/api.php';
@@ -717,10 +757,12 @@ class ChipGateway
         // existing and a nonexistent id (an uncaught exception for the latter), which is an
         // invoice-existence oracle for an anonymous caller.
         $currentUser = new \WHMCS\Authentication\CurrentUser();
-        $user = $currentUser->user();
-        $admin = $currentUser->isAuthenticatedAdmin();
+        $caller_kind = self::redirect_caller_kind(
+            (bool) $currentUser->isAuthenticatedAdmin(),
+            $currentUser->user() !== null
+        );
 
-        if (!$admin && !$user) {
+        if ($caller_kind === 'anonymous') {
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;
         }
@@ -735,11 +777,10 @@ class ChipGateway
             exit;
         }
 
-        if (!$admin) {
+        if ($caller_kind === 'client') {
             $current_user_client_id = $currentUser->client()->id;
-            $param_client_id = $params['clientdetails']['client_id'];
 
-            if ($current_user_client_id != $param_client_id) {
+            if (!self::redirect_client_matches($current_user_client_id, $params['clientdetails']['client_id'] ?? null)) {
                 \logActivity('CHIP Redirect: Attempt to access other client invoice with number #' . $get_invoice_id, $current_user_client_id);
                 header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
                 exit;

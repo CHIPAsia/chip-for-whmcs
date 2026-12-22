@@ -3,7 +3,7 @@
 ## [1.7.13] - 2026-12-22
 
 ### Fixed
-- Callback: an unauthenticated or malformed request no longer writes a `tblactivitylog` row. Every failure before the signature verifies answers the same 403; the `invalid X Signature` line is written at most once per invoice per hour (`CHIP_CALLBACK_REJECT_LOG_<invoiceid>`), and its reason is capped and sanitised (200 chars).
+- Callback: an unauthenticated or malformed request no longer writes a `tblactivitylog` row. Every failure before the signature verifies answers the same 403 with no log row; the `invalid X Signature` line draws from a single global budget of 10 per hour across all invoices (`CHIP_CALLBACK_REJECT_LOG_BUDGET`, claimed with a compare-and-set update), and its reason is capped and sanitised (200 chars).
 - `redirect.php` now authenticates before the invoice is loaded (an anonymous request is redirected to the client area with no log row and cannot probe invoice ids), and a failing invoice lookup is caught and redirected instead of throwing.
 - Callback signature verification and the redirect-token check are now small helpers (`ChipGateway::signature_is_valid()`, `ChipGateway::callback_public_key()`, `ChipGateway::redirect_token_matches()`); `redirect()` passes `$_GET['token']` straight to the helper, which accepts only a non-empty string, and any key lookup or verification error answers `false` (fail closed).
 - `link()` HTML-escapes the payment link `href`, the gateway logo `src` and the `title`.

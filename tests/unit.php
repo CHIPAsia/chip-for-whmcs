@@ -533,14 +533,29 @@ namespace {
     check('callback_public_key() returns the key the lookup answers', ChipGateway::callback_public_key(['secretKey' => 'sigtestkey0000002', 'brandId' => 'brand-sig']) === trim($public_pem));
     \GuzzleHttp\Client::$responder = null;
 
-    // ------------------------------------------------------------------ callback rejection log throttle
+    // ------------------------------------------------------------------ callback rejection log budget
 
     Capsule::$tables['tblconfiguration'] = [];
-    check('claim_callback_reject_log() grants the first log for an invoice', ChipHelpers::claim_callback_reject_log(61) === true);
-    check('claim_callback_reject_log() refuses a second log inside the hour', ChipHelpers::claim_callback_reject_log(61) === false);
-    check('claim_callback_reject_log() grants another invoice its own log', ChipHelpers::claim_callback_reject_log(62) === true);
-    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_61')->update(['value' => (string) (time() - 4000)]);
-    check('claim_callback_reject_log() grants again after the hour', ChipHelpers::claim_callback_reject_log(61) === true);
+    $granted = 0;
+
+    for ($i = 0; $i < 12; $i++) {
+        if (ChipHelpers::claim_callback_reject_log()) {
+            $granted++;
+        }
+    }
+
+    check('claim_callback_reject_log() grants a fixed global budget per window', $granted === 10, "granted={$granted}");
+    check('claim_callback_reject_log() keeps one settings row, not one per request', count(Capsule::$tables['tblconfiguration']) === 1, 'rows=' . count(Capsule::$tables['tblconfiguration']));
+
+    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10']);
+    check('claim_callback_reject_log() opens a fresh window after the hour', ChipHelpers::claim_callback_reject_log() === true);
+
+    // ------------------------------------------------------------------ redirect access decision
+
+    check('redirect_caller_kind() refuses an anonymous caller', ChipGateway::redirect_caller_kind(false, false) === 'anonymous');
+    check('redirect_caller_kind() lets an admin and a client proceed', ChipGateway::redirect_caller_kind(true, false) === 'admin' && ChipGateway::redirect_caller_kind(false, true) === 'client');
+    check('redirect_client_matches() accepts the invoice owner', ChipGateway::redirect_client_matches(5, '5') === true);
+    check('redirect_client_matches() refuses another client', ChipGateway::redirect_client_matches(5, 6) === false && ChipGateway::redirect_client_matches(5, null) === false);
 
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 

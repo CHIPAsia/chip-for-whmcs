@@ -45,11 +45,14 @@ class ChipHelpers
     /** Keep only the most recent purchase attempts per invoice. */
     private const INVOICE_PURCHASE_MAX = 5;
 
-    /** Throttle marker for the "invalid X Signature" activity-log line. */
-    private const CALLBACK_REJECT_LOG_PREFIX = 'CHIP_CALLBACK_REJECT_LOG_';
+    /** Global budget for the "invalid X Signature" activity-log line (one settings row, not one per invoice). */
+    private const CALLBACK_REJECT_LOG_NAME = 'CHIP_CALLBACK_REJECT_LOG_BUDGET';
 
-    /** At most one invalid-signature log line per invoice per hour, whoever sends the request. */
+    /** Window length of the budget. */
     private const CALLBACK_REJECT_LOG_TTL = 3600;
+
+    /** At most this many invalid-signature log lines per window, across all invoices. */
+    private const CALLBACK_REJECT_LOG_MAX = 10;
 
     public static function mark_capture_acknowledged(string $payment_id): void
     {
@@ -135,32 +138,63 @@ class ChipHelpers
     }
 
     /**
-     * Claim the right to write the "invalid X Signature" activity-log line for this invoice.
+     * Claim one slot in the global budget for the "invalid X Signature" activity-log line.
      *
      * The callback endpoint is public, so the rejection itself must never write a log row: an
-     * anonymous caller could otherwise add one row per request to tblactivitylog. The operator
-     * still wants to see that signatures are failing for a real invoice, so the first failure per
-     * invoice per TTL is logged and the rest are only answered 403.
+     * anonymous caller could otherwise add one row per request to tblactivitylog. A per-invoice
+     * allowance is not enough either: walking the invoice ids would still add one row per invoice
+     * per window and one settings row per invoice. The budget is therefore a single
+     * tblconfiguration row holding "window_start:count", and at most CALLBACK_REJECT_LOG_MAX
+     * lines are written per window across the whole installation. The slot is claimed with a
+     * compare-and-set UPDATE, so a burst of simultaneous requests cannot all win.
      */
-    public static function claim_callback_reject_log(int $invoice_id, int $ttl = self::CALLBACK_REJECT_LOG_TTL): bool
+    public static function claim_callback_reject_log(int $ttl = self::CALLBACK_REJECT_LOG_TTL, int $max = self::CALLBACK_REJECT_LOG_MAX): bool
     {
-        if ($invoice_id <= 0) {
-            return false;
-        }
-
-        $setting_name = self::CALLBACK_REJECT_LOG_PREFIX . $invoice_id;
-        $value = (string) Capsule::table('tblconfiguration')
-            ->where('setting', $setting_name)
-            ->value('value');
         $now = time();
+        $row = Capsule::table('tblconfiguration')
+            ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
+            ->first();
+        $current = $row === null ? '' : (string) ($row['value'] ?? '');
 
-        if ($value !== '' && ctype_digit($value) && ($now - (int) $value) < $ttl) {
+        $window_start = 0;
+        $count = 0;
+
+        if ($current !== '' && strpos($current, ':') !== false) {
+            $parts = explode(':', $current, 2);
+            $window_start = (int) $parts[0];
+            $count = (int) $parts[1];
+        }
+
+        if ($window_start <= 0 || ($now - $window_start) >= $ttl) {
+            $window_start = $now;
+            $count = 0;
+        }
+
+        if ($count >= $max) {
             return false;
         }
 
-        WHMCSSetting::setValue($setting_name, (string) $now);
+        $new_value = $window_start . ':' . ($count + 1);
 
-        return true;
+        if ($row === null) {
+            try {
+                Capsule::table('tblconfiguration')->insert([
+                    'setting' => self::CALLBACK_REJECT_LOG_NAME,
+                    'value' => $new_value,
+                ]);
+            } catch (\Exception $e) {
+                return false;
+            }
+
+            return true;
+        }
+
+        $updated = Capsule::table('tblconfiguration')
+            ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
+            ->where('value', $current)
+            ->update(['value' => $new_value]);
+
+        return $updated === 1;
     }
 
     /** @var string|null */
