@@ -112,6 +112,12 @@ namespace WHMCS\Database {
 
         public function insert(array $values): bool
         {
+            if (Capsule::$fail_next_insert) {
+                Capsule::$fail_next_insert = false;
+
+                throw new \RuntimeException('duplicate key');
+            }
+
             Capsule::$tables[$this->table][] = $values;
 
             return true;
@@ -185,6 +191,9 @@ namespace WHMCS\Database {
 
         /** @var list<int> Results that the next update() calls answer instead of applying the change. */
         public static $next_update_result = [];
+
+        /** @var bool Make the next insert() throw, as a duplicate-key insert of another request would. */
+        public static $fail_next_insert = false;
 
         public static function table(string $name): FakeQuery
         {
@@ -564,7 +573,13 @@ namespace {
     Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10:2']);
     check('claim_callback_reject_log() opens a fresh window after the hour', ChipHelpers::claim_callback_reject_log() === true);
     $summary = implode("\n", $GLOBALS['chip_log']);
-    check('claim_callback_reject_log() logs the suppressed count with the window start', substr_count($summary, '2 further invalid X Signature requests since') === 1, $summary);
+    check('claim_callback_reject_log() logs the suppressed count with the window start in UTC', substr_count($summary, '2 further invalid X Signature requests since') === 1 && strpos($summary, ' UTC') !== false, $summary);
+
+    // Another request creating the budget row first: the insert fails and this request claims nothing.
+    Capsule::$tables['tblconfiguration'] = [];
+    $GLOBALS['chip_log'] = [];
+    Capsule::$fail_next_insert = true;
+    check('claim_callback_reject_log() answers false when another request inserted the row first', ChipHelpers::claim_callback_reject_log() === false && $GLOBALS['chip_log'] === []);
 
     // The rollover is the claim: a request that loses the compare-and-set logs nothing.
     Capsule::$tables['tblconfiguration'] = [];

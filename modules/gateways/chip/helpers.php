@@ -187,7 +187,7 @@ class ChipHelpers
             if ($suppressed > 0) {
                 \logActivity(
                     'CHIP Callback Rejected: ' . $suppressed
-                    . ' further invalid X Signature requests since ' . date('Y-m-d H:i:s', $window_start)
+                    . ' further invalid X Signature requests since ' . gmdate('Y-m-d H:i:s', $window_start) . ' UTC'
                 );
             }
 
