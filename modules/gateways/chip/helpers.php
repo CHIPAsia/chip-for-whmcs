@@ -45,6 +45,15 @@ class ChipHelpers
     /** Keep only the most recent purchase attempts per invoice. */
     private const INVOICE_PURCHASE_MAX = 5;
 
+    /** Global budget for the "invalid X Signature" activity-log line (one settings row, not one per invoice). */
+    private const CALLBACK_REJECT_LOG_NAME = 'CHIP_CALLBACK_REJECT_LOG_BUDGET';
+
+    /** Window length of the budget. */
+    private const CALLBACK_REJECT_LOG_TTL = 3600;
+
+    /** At most this many invalid-signature log lines per window, across all invoices. */
+    private const CALLBACK_REJECT_LOG_MAX = 10;
+
     public static function mark_capture_acknowledged(string $payment_id): void
     {
         WHMCSSetting::setValue(self::CAPTURE_ACK_PREFIX . $payment_id, (string) time());
@@ -125,6 +134,104 @@ class ChipHelpers
                     // The lock is released when the connection closes.
                 }
             }
+        }
+    }
+
+    /**
+     * Claim one slot in the global budget for the "invalid X Signature" activity-log line.
+     *
+     * The callback endpoint is public, so the rejection itself must never write a log row: an
+     * anonymous caller could otherwise add one row per request to tblactivitylog. A per-invoice
+     * allowance is not enough either: walking the invoice ids would still add one row per invoice
+     * per window and one settings row per invoice. The budget is therefore a single
+     * tblconfiguration row holding "window_start:count:suppressed", and at most
+     * CALLBACK_REJECT_LOG_MAX lines are written per window across the whole installation. The slot
+     * is claimed with a compare-and-set UPDATE, so a burst of simultaneous requests cannot all win.
+     *
+     * The rollover is itself the claim: the request that replaces the expired value owns the new
+     * window, and only that request writes the summary line for the requests suppressed during the
+     * old window (at most one line per window, whoever else raced).
+     *
+     * While over budget, this still writes the suppressed counter to the same row (a small update
+     * on one row) so the total is known; skip this if a flood of that shape ever shows up in load.
+     */
+    public static function claim_callback_reject_log(int $ttl = self::CALLBACK_REJECT_LOG_TTL, int $max = self::CALLBACK_REJECT_LOG_MAX): bool
+    {
+        $now = time();
+        $current = Capsule::table('tblconfiguration')
+            ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
+            ->value('value');
+        $exists = $current !== null;
+        $current = (string) $current;
+
+        $window_start = 0;
+        $count = 0;
+        $suppressed = 0;
+
+        // A malformed stored value is read as "no window yet" - safe, it only opens a fresh window.
+        if ($current !== '' && strpos($current, ':') !== false) {
+            $parts = explode(':', $current);
+            $window_start = (int) $parts[0];
+            $count = max(0, (int) ($parts[1] ?? 0));
+            $suppressed = max(0, (int) ($parts[2] ?? 0));
+        }
+
+        if ($window_start <= 0 || ($now - $window_start) >= $ttl) {
+            // The rollover claim: this request becomes the first slot of the new window.
+            $new_value = $now . ':1:0';
+
+            if (!self::store_callback_reject_budget($exists, $current, $new_value)) {
+                return false;
+            }
+
+            if ($suppressed > 0) {
+                \logActivity(
+                    'CHIP Callback Rejected: ' . $suppressed
+                    . ' further invalid X Signature requests since ' . gmdate('Y-m-d H:i:s', $window_start) . ' UTC'
+                );
+            }
+
+            return true;
+        }
+
+        if ($count >= $max) {
+            // Over budget: only bump the suppressed counter in the same row, never a log row.
+            $new_value = $window_start . ':' . $count . ':' . ($suppressed + 1);
+            self::store_callback_reject_budget(true, $current, $new_value);
+
+            return false;
+        }
+
+        $new_value = $window_start . ':' . ($count + 1) . ':' . $suppressed;
+
+        return self::store_callback_reject_budget($exists, $current, $new_value);
+    }
+
+    /**
+     * Write the budget row: insert when it does not exist yet, otherwise a compare-and-set update
+     * (only the request that replaces the value it read wins). Returns true when this request
+     * wrote the row.
+     */
+    private static function store_callback_reject_budget(bool $exists, string $expected, string $new_value): bool
+    {
+        try {
+            if (!$exists) {
+                Capsule::table('tblconfiguration')->insert([
+                    'setting' => self::CALLBACK_REJECT_LOG_NAME,
+                    'value' => $new_value,
+                ]);
+
+                return true;
+            }
+
+            $updated = Capsule::table('tblconfiguration')
+                ->where('setting', self::CALLBACK_REJECT_LOG_NAME)
+                ->where('value', $expected)
+                ->update(['value' => $new_value]);
+
+            return $updated === 1;
+        } catch (\Throwable $e) {
+            return false;
         }
     }
 
@@ -865,11 +972,12 @@ class ChipHelpers
         foreach ($params as $key => $value) {
             $key = (string) $key;
 
-            if (strpos($key, $prefix) !== 0 || $value != 'on') {
+            if (strpos($key, $prefix) !== 0 || (string) $value !== 'on') {
                 continue;
             }
 
-            $tail = substr($key, strlen($prefix));
+            // (string) cast: on PHP < 8, substr() answers false when the key equals the prefix.
+            $tail = (string) substr($key, strlen($prefix));
 
             // A group key always counts; a legacy per-method key of a grouped method does not.
             if (!isset($groups[$tail]) && isset($group_members[$tail])) {

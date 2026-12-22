@@ -75,14 +75,15 @@ namespace WHMCS\Database {
         {
             $row = $this->first();
 
-            return $row === null ? null : ($row[$column] ?? null);
+            return $row === null ? null : ($row->{$column} ?? null);
         }
 
-        public function first(): ?array
+        /** @return object|null */
+        public function first()
         {
             $matches = $this->matches();
 
-            return empty($matches) ? null : $matches[0];
+            return empty($matches) ? null : (object) $matches[0];
         }
 
         public function count(): int
@@ -111,6 +112,12 @@ namespace WHMCS\Database {
 
         public function insert(array $values): bool
         {
+            if (Capsule::$fail_next_insert) {
+                Capsule::$fail_next_insert = false;
+
+                throw new \RuntimeException('duplicate key');
+            }
+
             Capsule::$tables[$this->table][] = $values;
 
             return true;
@@ -118,6 +125,10 @@ namespace WHMCS\Database {
 
         public function update(array $values): int
         {
+            if (!empty(Capsule::$next_update_result)) {
+                return (int) array_shift(Capsule::$next_update_result);
+            }
+
             $rows = Capsule::$tables[$this->table] ?? [];
             $updated = 0;
 
@@ -178,6 +189,12 @@ namespace WHMCS\Database {
         /** @var string 'grant' (default), 'deny' or 'throw' — drives the GET_LOCK stub. */
         public static $lock_mode = 'grant';
 
+        /** @var list<int> Results that the next update() calls answer instead of applying the change. */
+        public static $next_update_result = [];
+
+        /** @var bool Make the next insert() throw, as a duplicate-key insert of another request would. */
+        public static $fail_next_insert = false;
+
         public static function table(string $name): FakeQuery
         {
             return new FakeQuery($name);
@@ -206,13 +223,63 @@ namespace WHMCS\Database {
 }
 
 namespace GuzzleHttp {
+    class FakeBody
+    {
+        private $contents;
+
+        public function __construct(string $contents)
+        {
+            $this->contents = $contents;
+        }
+
+        public function getContents(): string
+        {
+            return $this->contents;
+        }
+    }
+
+    class FakeResponse
+    {
+        public $status;
+
+        private $body;
+
+        public function __construct(string $body, int $status = 200)
+        {
+            $this->body = new FakeBody($body);
+            $this->status = $status;
+        }
+
+        public function getBody(): FakeBody
+        {
+            return $this->body;
+        }
+
+        public function getStatusCode(): int
+        {
+            return $this->status;
+        }
+    }
+
     class Client
     {
         public $config;
 
+        /** @var callable|null (string, string, array): FakeResponse */
+        public static $responder = null;
+
         public function __construct(array $config = [])
         {
             $this->config = $config;
+        }
+
+        public function request(string $method, string $uri, array $options = [])
+        {
+            if (self::$responder !== null) {
+                return (self::$responder)($method, $uri, $options);
+            }
+
+            throw new \RuntimeException('guzzle stub: no responder configured');
         }
     }
 }
@@ -235,9 +302,11 @@ namespace WHMCS {
 }
 
 namespace {
+    $GLOBALS['chip_log'] = [];
+
     function logActivity($message, $user = ''): void
     {
-        // no-op for the tests
+        $GLOBALS['chip_log'][] = (string) $message;
     }
 
     require_once __DIR__ . '/../modules/gateways/chip/api.php';
@@ -443,6 +512,96 @@ namespace {
     check('redirect_token() returns a 32-hex session token and reuses it for the same invoice', preg_match('/^[0-9a-f]{32}$/', $token) === 1 && ChipGateway::redirect_token(77) === $token, $token);
     check('another invoice gets a different redirect token', ChipGateway::redirect_token(78) !== $token);
     check('the redirect token is kept in the session under the invoice key', ChipGateway::redirect_token(77) === (\WHMCS\Session::$data['chip_redirect_token_77'] ?? null));
+
+    check('redirect_token_matches() accepts the invoice\'s own token', ChipGateway::redirect_token_matches(77, $token) === true);
+    check('redirect_token_matches() refuses an empty or missing token', ChipGateway::redirect_token_matches(77, '') === false && ChipGateway::redirect_token_matches(77, 'deadbeef') === false);
+    check('redirect_token_matches() refuses another invoice\'s token', ChipGateway::redirect_token_matches(78, $token) === false && ChipGateway::redirect_token_matches(99, $token) === false);
+    check('redirect_token_matches() refuses a non-string token', ChipGateway::redirect_token_matches(77, [$token]) === false && ChipGateway::redirect_token_matches(77, null) === false);
+
+    // ------------------------------------------------------------------ callback signature
+
+    $rsa = \openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    $rsa_details = \openssl_pkey_get_details($rsa);
+    $public_pem = $rsa_details['key'];
+
+    $payload = '{"id":"pay_sig","status":"paid"}';
+    \openssl_sign($payload, $raw_signature, $rsa, OPENSSL_ALGO_SHA256);
+    $signature = base64_encode($raw_signature);
+
+    check('signature_is_valid() accepts a signature made with the matching private key', ChipGateway::signature_is_valid($payload, $signature, $public_pem) === true);
+    check('signature_is_valid() refuses a tampered payload', ChipGateway::signature_is_valid($payload . ' ', $signature, $public_pem) === false);
+    check('signature_is_valid() refuses an empty or null public key', ChipGateway::signature_is_valid($payload, $signature, '') === false && ChipGateway::signature_is_valid($payload, $signature, null) === false);
+    check('signature_is_valid() refuses a non-base64 signature', ChipGateway::signature_is_valid($payload, '!!!not-base64!!!', $public_pem) === false && ChipGateway::signature_is_valid($payload, '', $public_pem) === false);
+    check('signature_is_valid() refuses a garbage signature', ChipGateway::signature_is_valid($payload, base64_encode('nonsense'), $public_pem) === false);
+
+    $rsa_other = \openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    $other_public_pem = \openssl_pkey_get_details($rsa_other)['key'];
+    check('signature_is_valid() refuses a signature made by another key', ChipGateway::signature_is_valid($payload, $signature, $other_public_pem) === false);
+    check('signature_is_valid() refuses an unparseable public key', ChipGateway::signature_is_valid($payload, $signature, 'not-a-pem') === false);
+
+    // The gateway stub answers an API error: the lookup must fail closed.
+    \GuzzleHttp\Client::$responder = function ($method, $uri, $options) {
+        throw new \ChipAPIException('stub lookup failed');
+    };
+    check('callback_public_key() answers an empty key when the lookup fails', ChipGateway::callback_public_key(['secretKey' => 'sigtestkey0000001', 'brandId' => 'brand-sig']) === '');
+
+    // The gateway stub answers the key: the lookup returns it.
+    \GuzzleHttp\Client::$responder = function ($method, $uri, $options) use ($public_pem) {
+        return new \GuzzleHttp\FakeResponse($public_pem, 200);
+    };
+    check('callback_public_key() returns the key the lookup answers', ChipGateway::callback_public_key(['secretKey' => 'sigtestkey0000002', 'brandId' => 'brand-sig']) === trim($public_pem));
+    \GuzzleHttp\Client::$responder = null;
+
+    // ------------------------------------------------------------------ callback rejection log budget
+
+    Capsule::$tables['tblconfiguration'] = [];
+    $granted = 0;
+
+    for ($i = 0; $i < 12; $i++) {
+        if (ChipHelpers::claim_callback_reject_log()) {
+            $granted++;
+        }
+    }
+
+    check('claim_callback_reject_log() grants a fixed global budget per window', $granted === 10, "granted={$granted}");
+    check('claim_callback_reject_log() keeps one settings row, not one per request', count(Capsule::$tables['tblconfiguration']) === 1, 'rows=' . count(Capsule::$tables['tblconfiguration']));
+
+    $budget = (string) Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->value('value');
+    check('claim_callback_reject_log() counts requests over the budget as suppressed', substr($budget, -2) === ':2', $budget);
+
+    $GLOBALS['chip_log'] = [];
+    Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10:2']);
+    check('claim_callback_reject_log() opens a fresh window after the hour', ChipHelpers::claim_callback_reject_log() === true);
+    $summary = implode("\n", $GLOBALS['chip_log']);
+    check('claim_callback_reject_log() logs the suppressed count with the window start in UTC', substr_count($summary, '2 further invalid X Signature requests since') === 1 && strpos($summary, ' UTC') !== false, $summary);
+
+    // Another request creating the budget row first: the insert fails and this request claims nothing.
+    Capsule::$tables['tblconfiguration'] = [];
+    $GLOBALS['chip_log'] = [];
+    Capsule::$fail_next_insert = true;
+    check('claim_callback_reject_log() answers false when another request inserted the row first', ChipHelpers::claim_callback_reject_log() === false && $GLOBALS['chip_log'] === []);
+
+    // The rollover is the claim: a request that loses the compare-and-set logs nothing.
+    Capsule::$tables['tblconfiguration'] = [];
+    Capsule::table('tblconfiguration')->insert(['setting' => 'CHIP_CALLBACK_REJECT_LOG_BUDGET', 'value' => (time() - 4000) . ':10:2']);
+    $GLOBALS['chip_log'] = [];
+    Capsule::$next_update_result = [0];
+    check('claim_callback_reject_log() loses the rollover race silently', ChipHelpers::claim_callback_reject_log() === false && $GLOBALS['chip_log'] === [], implode(' | ', $GLOBALS['chip_log']));
+    check('claim_callback_reject_log() grants the rollover to the winner', ChipHelpers::claim_callback_reject_log() === true);
+    $summary = implode("\n", $GLOBALS['chip_log']);
+    check('claim_callback_reject_log() writes the rollover summary exactly once', substr_count($summary, 'further invalid X Signature requests since') === 1, $summary);
+
+    // A second claim on an existing row goes through the compare-and-set update (the real row is an object).
+    Capsule::$tables['tblconfiguration'] = [];
+    ChipHelpers::claim_callback_reject_log();
+    check('claim_callback_reject_log() claims again on the existing row', ChipHelpers::claim_callback_reject_log() === true);
+
+    // ------------------------------------------------------------------ redirect access decision
+
+    check('redirect_caller_kind() refuses an anonymous caller', ChipGateway::redirect_caller_kind(false, false) === 'anonymous');
+    check('redirect_caller_kind() lets an admin and a client proceed', ChipGateway::redirect_caller_kind(true, false) === 'admin' && ChipGateway::redirect_caller_kind(false, true) === 'client');
+    check('redirect_client_matches() accepts the invoice owner', ChipGateway::redirect_client_matches(5, '5') === true);
+    check('redirect_client_matches() refuses another client', ChipGateway::redirect_client_matches(5, 6) === false && ChipGateway::redirect_client_matches(5, null) === false);
 
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 
