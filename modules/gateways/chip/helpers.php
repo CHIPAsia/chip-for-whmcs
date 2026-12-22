@@ -865,11 +865,12 @@ class ChipHelpers
         foreach ($params as $key => $value) {
             $key = (string) $key;
 
-            if (strpos($key, $prefix) !== 0 || $value != 'on') {
+            if (strpos($key, $prefix) !== 0 || (string) $value !== 'on') {
                 continue;
             }
 
-            $tail = substr($key, strlen($prefix));
+            // (string) cast: on PHP < 8, substr() answers false when the key equals the prefix.
+            $tail = (string) substr($key, strlen($prefix));
 
             // A group key always counts; a legacy per-method key of a grouped method does not.
             if (!isset($groups[$tail]) && isset($group_members[$tail])) {

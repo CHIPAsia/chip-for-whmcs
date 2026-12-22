@@ -105,7 +105,7 @@ When adding a new payment method, create the `chip_*.php` wrapper, a `chip_*/` a
 Three GitHub Actions workflows in `.github/workflows/`:
 
 1. **`php-cs-fixer.yml`** — Lint on push/PR to `main`.
-2. **`tests.yml`** — Runs `php tests/unit.php` on push/PR to `main` (PHP 7.4 and 8.3).
+2. **`tests.yml`** — Runs `php tests/unit.php` on push/PR to `main` (PHP 7.1, 7.4 and 8.3).
 3. **`build-release.yml`** — On PR: builds `chip-for-whmcs-pr-<#>.zip` (modules/ + LICENSE) and uploads as workflow artifact. On tag push: creates a GitHub Release with the same archive using `softprops/action-gh-release`.
 
 Every `uses:` is pinned to a full commit SHA with the version in a comment — do not put a mutable tag back.

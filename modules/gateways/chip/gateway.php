@@ -102,10 +102,14 @@ class ChipGateway
             }
         }
 
+        $redirect_url = $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . $params['invoiceid']
+          . '&gateway=' . rawurlencode((string) $gateway_name)
+          . '&token=' . rawurlencode(self::redirect_token((int) $params['invoiceid']));
+
         $html = '<p>'
           . nl2br($params['paymentInformation'])
           . '<br />'
-          . '<a href="' . $params['systemurl'] . 'modules/gateways/chip/redirect.php?invoiceid=' . $params['invoiceid'] . '&gateway=' . $gateway_name . '&token=' . rawurlencode(self::redirect_token((int) $params['invoiceid'])) . '">'
+          . '<a href="' . htmlspecialchars($redirect_url, ENT_QUOTES, 'UTF-8') . '">'
           . '<img height="44px" src="' . $params['systemurl'] . 'modules/gateways/' . $gateway_name . '/' . $image_file . '" title="' . \Lang::trans($image_title) . '">'
           . '</a>'
           . '<br />'
@@ -133,6 +137,21 @@ class ChipGateway
         }
 
         return $token;
+    }
+
+    /**
+     * Does $given match the redirect token stored in this session for the invoice? Only a
+     * non-empty string can match; an array in $_GET['token'] or another invoice's token does not.
+     */
+    public static function redirect_token_matches(int $invoice_id, $given): bool
+    {
+        if (!is_string($given) || $given === '') {
+            return false;
+        }
+
+        $expected = Session::get('chip_redirect_token_' . $invoice_id);
+
+        return is_string($expected) && $expected !== '' && hash_equals($expected, $given);
     }
 
     /** Printable, bounded rendering of a request value for the activity log. */
@@ -519,14 +538,60 @@ class ChipGateway
      * Refuse a callback whose signature is not verified yet. Every failure before the signature
      * check gets the same response and a generic body: distinct messages ("Module Not Activated",
      * a 500 on a missing secretKey) would tell an unauthenticated caller which gateway modules are
-     * active and which invoice ids exist. The reason goes to the activity log for the operator.
+     * active and which invoice ids exist.
+     *
+     * The endpoint is public, so only failures attributable to a resolved invoice ($log = true)
+     * write an activity-log row — otherwise one cheap request per row could fill tblactivitylog.
      */
-    private static function reject_callback(string $reason): void
+    private static function reject_callback(string $reason = '', bool $log = false): void
     {
-        \logActivity('CHIP Callback Rejected: ' . $reason);
+        if ($log && $reason !== '') {
+            \logActivity('CHIP Callback Rejected: ' . substr($reason, 0, 200));
+        }
 
         \http_response_code(403);
         die('Forbidden');
+    }
+
+    /**
+     * The CHIP public key used to verify a callback signature. Any failure (missing credentials, a
+     * throwing lookup, an unusable key) answers an empty string, which fails the signature check.
+     */
+    public static function callback_public_key(array $params): string
+    {
+        try {
+            $key = \ChipAction::retrieve_public_key($params);
+
+            return is_string($key) ? $key : '';
+        } catch (\Exception $e) {
+            return '';
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    /**
+     * Decide whether an X-Signature header is a valid signature of $content by $public_key.
+     * A missing/unusable key, a signature that is not strict base64, and a verification error all
+     * answer false.
+     */
+    public static function signature_is_valid($content, $signature_header, $public_key): bool
+    {
+        if (!is_string($public_key) || $public_key === '') {
+            return false;
+        }
+
+        $signature = \base64_decode((string) $signature_header, true);
+
+        if ($signature === false || $signature === '') {
+            return false;
+        }
+
+        try {
+            return \openssl_verify((string) $content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
     public static function callback($gateway_name)
@@ -566,37 +631,22 @@ class ChipGateway
         try {
             $invoice = new \WHMCS\Invoice($get_invoice_id);
             $params = $invoice->getGatewayInvoiceParams();
-        } catch (\Exception $e) {
-            self::reject_callback('invoice #' . $get_invoice_id . ' lookup failed: ' . $e->getMessage());
+        } catch (\Throwable $e) {
+            self::reject_callback('invoice #' . $get_invoice_id . ' lookup failed: ' . $e->getMessage(), true);
         }
 
         if (empty($params['secretKey']) || empty($params['brandId'])) {
-            self::reject_callback('invoice #' . $get_invoice_id . ' has no CHIP gateway settings');
+            self::reject_callback('invoice #' . $get_invoice_id . ' has no CHIP gateway settings', true);
         }
 
-        $verified = false;
-
-        try {
-            $public_key = \ChipAction::retrieve_public_key($params);
-            $signature = \base64_decode((string) $_SERVER['HTTP_X_SIGNATURE'], true);
-
-            if ($public_key !== '' && $signature !== false) {
-                $verified = \openssl_verify($content, $signature, $public_key, 'sha256WithRSAEncryption') === 1;
-            }
-        } catch (\Exception $e) {
-            $verified = false;
-        } catch (\Throwable $e) {
-            $verified = false;
-        }
-
-        if (!$verified) {
-            self::reject_callback('invalid X Signature for invoice #' . $get_invoice_id);
+        if (!self::signature_is_valid($content, $_SERVER['HTTP_X_SIGNATURE'], self::callback_public_key($params))) {
+            self::reject_callback('invalid X Signature for invoice #' . $get_invoice_id, true);
         }
 
         $payment = \json_decode($content, true);
 
         if (!\is_array($payment) || !isset($payment['status'])) {
-            \header('Bad Request', true, 400);
+            \http_response_code(400);
             die('Invalid payload');
         }
 
@@ -608,7 +658,7 @@ class ChipGateway
                 isset($payment['brand_id']) && \is_scalar($payment['brand_id']) ? (string) $payment['brand_id'] : '(none)',
                 $get_invoice_id
             ));
-            \header('Bad Request', true, 400);
+            \http_response_code(400);
             die('Payment does not match invoice');
         }
 
@@ -659,12 +709,6 @@ class ChipGateway
         $invoice = new \WHMCS\Invoice($get_invoice_id);
         $params = $invoice->getGatewayInvoiceParams();
 
-        if ($params['paymentmethod'] != $gateway_module) {
-            logActivity('CHIP Redirect: Gateway mismatch. Expected ' . self::sanitize_log_value($gateway_module) . ', got ' . $params['paymentmethod']);
-            header('Location: ' . $params['returnurl']);
-            exit;
-        }
-
         $currentUser = new \WHMCS\Authentication\CurrentUser();
         $user = $currentUser->user();
         $admin = $currentUser->isAuthenticatedAdmin();
@@ -686,12 +730,20 @@ class ChipGateway
             exit;
         }
 
+        // Checked only after authentication: the mismatch answer (redirect to returnurl instead of
+        // SystemURL) would otherwise tell an unauthenticated caller that the invoice exists and
+        // uses another gateway.
+        if ($params['paymentmethod'] != $gateway_module) {
+            logActivity('CHIP Redirect: Gateway mismatch. Expected ' . self::sanitize_log_value($gateway_module) . ', got ' . $params['paymentmethod']);
+            header('Location: ' . $params['returnurl']);
+            exit;
+        }
+
         // The link rendered by link() carries a token stored in this session. A third-party page
         // cannot read it, so it cannot make a logged-in client start a purchase on a plain GET.
-        $expected_token = Session::get('chip_redirect_token_' . $get_invoice_id);
-        $given_token = isset($_GET['token']) ? (string) $_GET['token'] : '';
+        $given_token = isset($_GET['token']) && is_string($_GET['token']) ? $_GET['token'] : '';
 
-        if (!is_string($expected_token) || $expected_token === '' || !hash_equals($expected_token, $given_token)) {
+        if (!self::redirect_token_matches($get_invoice_id, $given_token)) {
             \logActivity('CHIP Redirect: Refused invoice #' . $get_invoice_id . ' - missing or wrong session token');
             header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
             exit;

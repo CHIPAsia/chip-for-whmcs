@@ -1,5 +1,16 @@
 == Changelog ==
 
+## [1.7.13] - 2026-12-22
+
+### Fixed
+- Callback: malformed or unauthenticated requests that fail before the invoice resolves (no invoiceid, empty body, missing X-Signature, invalid invoice id, module not activated) answer 403 without writing an activity-log row. Only failures tied to a resolved invoice are logged, and the reason is capped at 200 characters — an unauthenticated caller can no longer fill `tblactivitylog` with one request per row.
+- `redirect()` checks authentication before the gateway-mismatch branch, so an unauthenticated caller can no longer tell an invoice that exists on another gateway from one that does not.
+- Callback signature verification and the redirect-token check are now small helpers (`ChipGateway::signature_is_valid()`, `ChipGateway::callback_public_key()`, `ChipGateway::redirect_token_matches()`); a `?token[]=x` array no longer triggers an "Array to string conversion" warning, and any key lookup or verification error answers `false` (fail closed).
+- `collect_whitelist_keys()` casts the key tail to string (PHP < 8 `substr()` returns `false` when the key equals the prefix) and compares the value strictly.
+- The payment link's `href` is HTML-escaped (`&amp;` between query parameters).
+- Callback 400 responses use `http_response_code(400)` instead of `header('Bad Request', true, 400)`.
+- CI: unit checks also run on PHP 7.1 (the documented minimum); the release workflow passes the validated version to the upload and release steps through `env`.
+
 ## [1.7.12] - 2026-12-21
 
 ### Security
@@ -13,7 +24,7 @@
 
 ### Fixed
 - Invoice marker lock name is scoped to the database (`chip_inv_marker_<md5(db|invoice)>`): WHMCS installs sharing one MySQL server no longer contend on the same lock. A failing `GET_LOCK` query is caught and the marker update proceeds without the lock, as documented. `forget_invoice_purchase()` now takes the same lock as the other marker writes.
-- `tests/unit.php` covers the new behaviour (34 checks): legacy whitelist rows, cardholder name sanitisation, lock name/pairing, lock fail-open, re-remember ordering, forgetting the last id.
+- `tests/unit.php` covers the new behaviour (37 checks): legacy whitelist rows, cardholder name sanitisation, lock name/pairing, lock fail-open, re-remember ordering, forgetting the last id.
 
 ## [1.7.11] - 2026-12-21
 

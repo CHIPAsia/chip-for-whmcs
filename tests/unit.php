@@ -444,6 +444,28 @@ namespace {
     check('another invoice gets a different redirect token', ChipGateway::redirect_token(78) !== $token);
     check('the redirect token is kept in the session under the invoice key', ChipGateway::redirect_token(77) === (\WHMCS\Session::$data['chip_redirect_token_77'] ?? null));
 
+    check('redirect_token_matches() accepts the invoice\'s own token', ChipGateway::redirect_token_matches(77, $token) === true);
+    check('redirect_token_matches() refuses an empty or missing token', ChipGateway::redirect_token_matches(77, '') === false && ChipGateway::redirect_token_matches(77, 'deadbeef') === false);
+    check('redirect_token_matches() refuses another invoice\'s token', ChipGateway::redirect_token_matches(78, $token) === false && ChipGateway::redirect_token_matches(99, $token) === false);
+    check('redirect_token_matches() refuses a non-string token', ChipGateway::redirect_token_matches(77, [$token]) === false && ChipGateway::redirect_token_matches(77, null) === false);
+
+    // ------------------------------------------------------------------ callback signature
+
+    $rsa = \openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    $rsa_details = \openssl_pkey_get_details($rsa);
+    $public_pem = $rsa_details['key'];
+
+    $payload = '{"id":"pay_sig","status":"paid"}';
+    \openssl_sign($payload, $raw_signature, $rsa, OPENSSL_ALGO_SHA256);
+    $signature = base64_encode($raw_signature);
+
+    check('signature_is_valid() accepts a signature made with the matching private key', ChipGateway::signature_is_valid($payload, $signature, $public_pem) === true);
+    check('signature_is_valid() refuses a tampered payload', ChipGateway::signature_is_valid($payload . ' ', $signature, $public_pem) === false);
+    check('signature_is_valid() refuses an empty or null public key', ChipGateway::signature_is_valid($payload, $signature, '') === false && ChipGateway::signature_is_valid($payload, $signature, null) === false);
+    check('signature_is_valid() refuses a non-base64 signature', ChipGateway::signature_is_valid($payload, '!!!not-base64!!!', $public_pem) === false && ChipGateway::signature_is_valid($payload, '', $public_pem) === false);
+    check('signature_is_valid() refuses a garbage signature', ChipGateway::signature_is_valid($payload, base64_encode('nonsense'), $public_pem) === false);
+    check('callback_public_key() answers an empty key instead of throwing when the lookup fails', ChipGateway::callback_public_key(['secretKey' => '', 'brandId' => '']) === '');
+
     echo 'RESULT: ' . $total . ' checks, ' . ($total - $failed) . ' passed, ' . $failed . " failed\n";
 
     exit($failed === 0 ? 0 : 1);
