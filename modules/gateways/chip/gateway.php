@@ -782,7 +782,7 @@ class ChipGateway
             $current_user_client_id = $client === null ? null : $client->id;
 
             if (!self::redirect_client_matches($current_user_client_id, $params['clientdetails']['client_id'] ?? null)) {
-                \logActivity('CHIP Redirect: Attempt to access other client invoice with number #' . $get_invoice_id, $current_user_client_id);
+                \logActivity('CHIP Redirect: Attempt to access other client invoice with number #' . $get_invoice_id, (int) $current_user_client_id);
                 header('Location: ' . $GLOBALS['CONFIG']['SystemURL']);
                 exit;
             }

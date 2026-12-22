@@ -119,6 +119,10 @@ namespace WHMCS\Database {
 
         public function update(array $values): int
         {
+            if (!empty(Capsule::$next_update_result)) {
+                return (int) array_shift(Capsule::$next_update_result);
+            }
+
             $rows = Capsule::$tables[$this->table] ?? [];
             $updated = 0;
 
@@ -178,6 +182,9 @@ namespace WHMCS\Database {
 
         /** @var string 'grant' (default), 'deny' or 'throw' — drives the GET_LOCK stub. */
         public static $lock_mode = 'grant';
+
+        /** @var list<int> Results that the next update() calls answer instead of applying the change. */
+        public static $next_update_result = [];
 
         public static function table(string $name): FakeQuery
         {
@@ -557,7 +564,17 @@ namespace {
     Capsule::table('tblconfiguration')->where('setting', 'CHIP_CALLBACK_REJECT_LOG_BUDGET')->update(['value' => (time() - 4000) . ':10:2']);
     check('claim_callback_reject_log() opens a fresh window after the hour', ChipHelpers::claim_callback_reject_log() === true);
     $summary = implode("\n", $GLOBALS['chip_log']);
-    check('claim_callback_reject_log() logs one summary line for the suppressed requests', strpos($summary, '2 further invalid X Signature requests in the last hour') !== false, $summary);
+    check('claim_callback_reject_log() logs the suppressed count with the window start', substr_count($summary, '2 further invalid X Signature requests since') === 1, $summary);
+
+    // The rollover is the claim: a request that loses the compare-and-set logs nothing.
+    Capsule::$tables['tblconfiguration'] = [];
+    Capsule::table('tblconfiguration')->insert(['setting' => 'CHIP_CALLBACK_REJECT_LOG_BUDGET', 'value' => (time() - 4000) . ':10:2']);
+    $GLOBALS['chip_log'] = [];
+    Capsule::$next_update_result = [0];
+    check('claim_callback_reject_log() loses the rollover race silently', ChipHelpers::claim_callback_reject_log() === false && $GLOBALS['chip_log'] === [], implode(' | ', $GLOBALS['chip_log']));
+    check('claim_callback_reject_log() grants the rollover to the winner', ChipHelpers::claim_callback_reject_log() === true);
+    $summary = implode("\n", $GLOBALS['chip_log']);
+    check('claim_callback_reject_log() writes the rollover summary exactly once', substr_count($summary, 'further invalid X Signature requests since') === 1, $summary);
 
     // A second claim on an existing row goes through the compare-and-set update (the real row is an object).
     Capsule::$tables['tblconfiguration'] = [];

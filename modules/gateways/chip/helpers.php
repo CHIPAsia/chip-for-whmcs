@@ -148,9 +148,12 @@ class ChipHelpers
      * CALLBACK_REJECT_LOG_MAX lines are written per window across the whole installation. The slot
      * is claimed with a compare-and-set UPDATE, so a burst of simultaneous requests cannot all win.
      *
-     * Requests over the budget are counted in the same row and reported as one summary line when
-     * the window rolls over, so an operator whose callbacks are all failing still sees the volume
-     * without the table growing per request.
+     * The rollover is itself the claim: the request that replaces the expired value owns the new
+     * window, and only that request writes the summary line for the requests suppressed during the
+     * old window (at most one line per window, whoever else raced).
+     *
+     * While over budget, this still writes the suppressed counter to the same row (a small update
+     * on one row) so the total is known; skip this if a flood of that shape ever shows up in load.
      */
     public static function claim_callback_reject_log(int $ttl = self::CALLBACK_REJECT_LOG_TTL, int $max = self::CALLBACK_REJECT_LOG_MAX): bool
     {
@@ -174,31 +177,34 @@ class ChipHelpers
         }
 
         if ($window_start <= 0 || ($now - $window_start) >= $ttl) {
-            if ($suppressed > 0) {
-                \logActivity('CHIP Callback Rejected: ' . $suppressed . ' further invalid X Signature requests in the last hour');
+            // The rollover claim: this request becomes the first slot of the new window.
+            $new_value = $now . ':1:0';
+
+            if (!self::store_callback_reject_budget($exists, $current, $new_value)) {
+                return false;
             }
 
-            $window_start = $now;
-            $count = 0;
-            $suppressed = 0;
+            if ($suppressed > 0) {
+                \logActivity(
+                    'CHIP Callback Rejected: ' . $suppressed
+                    . ' further invalid X Signature requests since ' . date('Y-m-d H:i:s', $window_start)
+                );
+            }
+
+            return true;
         }
 
         if ($count >= $max) {
             // Over budget: only bump the suppressed counter in the same row, never a log row.
             $new_value = $window_start . ':' . $count . ':' . ($suppressed + 1);
-
-            self::store_callback_reject_budget($exists, $current, $new_value);
+            self::store_callback_reject_budget(true, $current, $new_value);
 
             return false;
         }
 
         $new_value = $window_start . ':' . ($count + 1) . ':' . $suppressed;
 
-        if (!$exists) {
-            return self::store_callback_reject_budget(false, $current, $new_value);
-        }
-
-        return self::store_callback_reject_budget(true, $current, $new_value);
+        return self::store_callback_reject_budget($exists, $current, $new_value);
     }
 
     /**
